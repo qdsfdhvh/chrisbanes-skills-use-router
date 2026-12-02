@@ -148,20 +148,11 @@ and resume only for an actionable event.
 
 ### Repair progress gate
 
-For an ordinary in-scope repair outside required CI, compare the failure after
-each repair with its previous terminal result. A second occurrence of the same
-sanitized failure with no new diagnostic direction is a stall, not a reason to
-repeat the edit or move the issue to Todo. Ask one bounded read-only evidence
-helper about that failure and give the result to the same ticket owner. Resume
-repair only with a concrete new direction. Otherwise preserve the claim and
-worktree as an exact ticket-local blocker and continue unrelated work. If no
-Agent Setup exists, use the shared capability-based selection for an available
-read-only evidence helper. If Agent Setup exists but no eligible
-`read-only-evidence` profile is configured, or no runtime helper is available,
-preserve that same blocker and report the missing helper capability without
-retrying or rerouting the owner.
-Do not repeat the helper on unchanged evidence. Expected red tests in a
-test-first slice are not repair failures. In `drain`, required CI uses its
+Apply [shared ticket failure handling](../../deliver-issue/references/delivery-lifecycle.md#resolve-a-ticket-failure)
+to ordinary repairs. Select the evidence helper from the configured `read-only-evidence`
+profiles, or by runtime capability when Agent Setup is absent. Report a
+missing eligible helper as the blocker. Preserve the claim and worktree
+when the ticket stalls. In `drain`, required CI uses its
 [three-round parking gate](drain-scheduler.md#terminal-required-ci-parking).
 In `next`, count a required-CI repair round only after the owner makes a
 bounded fix or evidence-supported rerun and the required check again reaches
@@ -224,13 +215,15 @@ original creation body. After every PR creation or body edit, apply the binding'
 [closing reference verification](github-binding.md#closing-reference-verification). Keep claim/agent while open; drain follows
 Remote Waiting and terminal-CI parking,
 next shepherds directly through `deliver-issue`'s Project mode. For feedback,
-invoke `shepherd` for triage and PR actions. Resume the same executor through
-the ticket handoff for code repairs. Apply owner-driven behavioral testing and repeat affected
-validation and review against the new final HEAD, reply inline where possible,
-and resolve only after reply
-and required fix. Address every comment unless explicitly
-very low priority; return material maintainer direction to the controller for
-a ticket-local decision pause. Silence is not approval:
+invoke `shepherd` for triage, inline replies and thread resolution. Resume the
+same executor through the ticket handoff for code repairs or a single in-scope
+`rethink`. Apply owner-driven behavioral testing and repeat affected validation
+and review against the new final HEAD. Verify external comments as hypotheses
+under [Behavioral review and repair](../../implement-with-subagents/references/behavioral-review.md),
+recording deferrals in the PR/handoff; only the controller may create
+follow-up issues with explicit authority. Route out-of-scope or post-`rethink`
+escalations through ticket failure handling, and return material maintainer
+direction to the controller for a ticket-local decision pause. Silence is not approval:
 merge only with required reviews/checks terminal-green, mergeable PR, and
 recorded authority. Use scheduler/wait mechanisms, never long sleep.
 

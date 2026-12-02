@@ -44,10 +44,11 @@ the selected mode retains its approval, authority and finish gates.
 ## Implementation and validation
 
 1. Apply [Behavioral review and repair](../../implement-with-subagents/references/behavioral-review.md) for implementation
-   checkpoints, batched findings, immediate interruptions, demonstrated boundary
-   failures, review coverage accounts, external-review convergence and
-   browser failure diagnostics. It owns those rules; keep their evidence in the
-   delivery record below.
+   checkpoints, batched findings, immediate interruptions, external-comment
+   hypothesis triage and qualified deferrals, demonstrated boundary
+   failures, review coverage accounts, external-review convergence, `rethink`
+   routing and browser failure diagnostics. It owns those rules; keep their
+   evidence in the delivery record below.
 2. Select affected tests from the changed contract and its existing consumers,
    not only edited files or new tests. For shared structures, inspect field
    inventories and projections such as comparison/reuse keys, serialization and
@@ -118,13 +119,12 @@ the selected mode retains its approval, authority and finish gates.
    check or intentional fault, restore the candidate and report the actual order.
 2. When user or repository policy requires the installed `tdd` skill, follow
    its confirmed-seam and red-before-green requirements. Record actual evidence.
-3. Record routine implementation, fixture and mechanical plan corrections briefly
-   in the same record and continue when requirements, coverage, architecture and
-   authority are unchanged. Renew affected evidence without a plan-publication
-   cycle. Material design changes require replanning; changed outcomes, weakened
-   qualification, privacy policy, expanded permissions or exhausted budgets need
-   the appropriate authority decision. Uncertain impact requires investigation,
-   not automatic classification as a correction.
+3. Apply [ticket failure handling](delivery-lifecycle.md#resolve-a-ticket-failure)
+   to classify corrections and replans. Record routine corrections in the
+   delivery record and renew affected evidence without a plan publication.
+   Changes to qualification or live allowances follow the
+   [qualification procedure](qualification-failure.md).
+
 4. Default to one independent review of the integrated candidate and focused
    repair reviews. Reuse valid prior plan and implementation reviews. Require an
    earlier review only for a named risk that must be settled before proceeding;
@@ -219,7 +219,9 @@ the selected mode retains its approval, authority and finish gates.
 4. Require the [behavioral coverage account](../../implement-with-subagents/references/behavioral-review.md) alongside
    each verdict. Return findings to the implementation owner for repair or an
    evidence-based disposition. The bundled independent route requires a `ship`, `fix-first`
-   or `rethink` verdict with separate results for the required contracts. Keep
+   or `rethink` verdict with separate results for the required contracts. Route
+   `rethink` under [Behavioral review and repair](../../implement-with-subagents/references/behavioral-review.md),
+   escalating through [ticket failure handling](delivery-lifecycle.md#resolve-a-ticket-failure). Keep
    explicitly invoked providers' required output intact and record the delivery
    gate decision separately. After repairs, renew affected validation
    and review, then confirm combined valid coverage of the final clean head
