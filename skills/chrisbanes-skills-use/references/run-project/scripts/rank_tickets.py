@@ -7,31 +7,179 @@ import argparse
 import json
 import math
 import sys
+from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal, TypedDict, Union, cast
 
 
 class InputError(ValueError):
     """Raised when a normalized query violates the queue contract."""
 
 
-IMPLEMENTATION_ACTIONS = {"resume-pr", "resume-implementation"}
+ExecutionAction = Literal[
+    "resume-pr", "resume-implementation", "resume-planning-handoff", "resume-planning", "plan"
+]
+WayfinderAction = Literal["resume-wayfinder-reconciliation", "resume-wayfind", "wayfind"]
+ResumeAction = Union[ExecutionAction, WayfinderAction]
+Role = Literal["human", "human-epic", "triage"]
+RoleAction = Literal["perform-human-work", "triage"]
+ResolutionMode = Literal["afk", "hitl"]
+Action = Union[ResumeAction, RoleAction, Literal["stop-preserve", "claim"]]
+
+
+class TicketEvidence(TypedDict, total=False):
+    scopeParent: bool
+    implementationPlan: Any
+    implementationPlans: Any
+    replanRequest: Any
+    parentIssue: Any
+    wayfinderReconciliation: Any
+    wayfinderTaskMode: Any
+    wayfinderAfkEvidence: Any
+
+
+class TicketPayload(TicketEvidence):
+    """Validated envelope with original values retained for controller readback."""
+
+    number: int
+    state: Any
+    itemId: str
+    parked: bool
+    projectStatus: str
+    projectPriority: str | None
+    projectPosition: Any
+    labels: Any
+    assignees: Any
+    blockerRefs: Any
+    openDescendants: Any
+    openPullRequests: Any
+
+
+class PullRequestFlags(TypedDict, total=False):
+    linksIssue: bool
+    verifiedPartial: bool
+
+
+class PullRequest(PullRequestFlags):
+    url: str
+    closesIssue: bool
+
+
+class ExecutionPullRequest(PullRequest):
+    author: str
+    headSha: str
+    baseRepository: str
+    baseRefName: str
+
+
+@dataclass(frozen=True)
+class Ticket:
+    state: str
+    status: str
+    scope_parent: bool
+    assignees: list[str]
+    labels: list[str]
+    blockers: list[str]
+    open_descendants: list[str]
+    pull_requests: list[PullRequest]
+    position: float
+    priority_rank: int
+    errors: list[str]
+    exclusions: list[str]
+
+
+class RankedTicket(TypedDict):
+    ticket: TicketPayload
+    priorityRank: int
+    projectPosition: float
+    errors: list[str]
+    exclusions: list[str]
+
+
+class Contender(RankedTicket):
+    assignedToCurrentUser: bool
+    activeClaim: bool
+    preservedReplan: bool
+    resumeAction: ResumeAction
+    resolutionMode: ResolutionMode
+
+
+class WayfinderAnalysis(Contender):
+    wayfinderType: str
+
+
+class RoleAnalysis(RankedTicket):
+    role: Role | None
+    action: RoleAction | None
+    blockerReasons: list[str]
+
+
+class ActionEntry(TypedDict):
+    ticket: TicketPayload
+    action: Action
+
+
+class StoppedItem(ActionEntry):
+    reasons: list[str]
+
+
+class ParkedItem(TypedDict):
+    ticket: TicketPayload
+    role: Role | None
+    reasons: list[str]
+
+
+class WayfinderHitl(TypedDict):
+    ticket: TicketPayload
+    action: Literal["resolve-wayfinder-hitl", "resume-wayfinder-hitl"]
+    type: str
+
+
+class RejectedTicket(TypedDict):
+    number: Any
+    reasons: list[str]
+
+
+@dataclass(frozen=True)
+class ClaimMarker:
+    field: Literal["status", "label"]
+    value: str
+    requires_assignment: bool
+
+
+class WayfinderOutput(TypedDict, total=False):
+    wayfinderHumanFrontier: list[WayfinderHitl]
+    wayfinderClaimedHitl: list[WayfinderHitl]
+    selectedWayfinderTicket: int
+
+
+class RankOutput(WayfinderOutput):
+    claimLimit: int
+    stoppedItems: list[StoppedItem]
+    blockedClaims: list[RejectedTicket]
+    blockedPlanningClaims: list[RejectedTicket]
+    claims: list[ActionEntry]
+    candidates: list[ActionEntry]
+    triageCandidates: list[ActionEntry]
+    readyEpics: list[object]
+    humanActions: list[ActionEntry]
+    parkedBlocked: list[ParkedItem]
+    excluded: list[RejectedTicket]
+
+
+IMPLEMENTATION_ACTIONS: set[ResumeAction] = {"resume-pr", "resume-implementation"}
 AGENT_WORK_LABEL = "ready-for-agent"
-CLAIM_ACTION_RANK = {
-    "resume-pr": 1,
-    "resume-implementation": 1,
-    "resume-wayfinder-reconciliation": 2,
-}
-CANDIDATE_ACTION_RANK = {
+CANDIDATE_ACTION_RANK: dict[ResumeAction, int] = {
     "resume-pr": 0,
     "resume-implementation": 1,
     "plan": 2,
     "wayfind": 2,
 }
-CANDIDATE_OUTPUT_ACTIONS = {"resume-implementation": "claim"}
+CANDIDATE_OUTPUT_ACTIONS: dict[ResumeAction, Action] = {"resume-implementation": "claim"}
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Validate claims and rank eligible normalized tracker items.",
     )
@@ -151,7 +299,7 @@ def parse_args() -> argparse.Namespace:
         default=1,
         help="Positive implementation-claim limit established by the controller.",
     )
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
 def configured_wayfinder_labels(args: argparse.Namespace) -> dict[str, str] | None:
@@ -171,7 +319,7 @@ def configured_wayfinder_labels(args: argparse.Namespace) -> dict[str, str] | No
             "Wayfinder labels must be configured together; missing "
             + ", ".join(missing),
         )
-    if any(not isinstance(label, str) or not label for label in labels.values()):
+    if any(not isinstance(label, str) or not label.strip() for label in labels.values()):
         raise InputError("Wayfinder labels must be non-empty strings")
     if len(set(labels.values())) != len(labels):
         raise InputError("Wayfinder labels must be unique")
@@ -236,10 +384,10 @@ def pull_request_values(
     number: Any,
     *,
     require_execution_fields: bool,
-) -> list[dict[str, Any]]:
+) -> list[PullRequest]:
     if not isinstance(values, list):
         raise InputError(f"ticket {number}: openPullRequests must be an array")
-    result: list[dict[str, Any]] = []
+    result: list[PullRequest] = []
     for value in values:
         if not isinstance(value, dict):
             raise InputError(
@@ -265,11 +413,10 @@ def pull_request_values(
                     f"ticket {number}: pull request {field} must be a boolean",
                 )
         if not require_execution_fields:
-            result.append(value)
+            result.append(cast(PullRequest, value))
             continue
         for field in (
             "author",
-            "headRepository",
             "headRefName",
             "headSha",
             "baseRepository",
@@ -280,7 +427,7 @@ def pull_request_values(
             raise InputError(
                 f"ticket {number}: pull request isDraft must be a boolean",
             )
-        result.append(value)
+        result.append(cast(ExecutionPullRequest, value))
     return result
 
 
@@ -307,7 +454,7 @@ def project_priority_rank(
     ), None
 
 
-def require_ticket_shape(ticket: Any) -> dict[str, Any]:
+def require_ticket_shape(ticket: Any) -> TicketPayload:
     if not isinstance(ticket, dict):
         raise InputError(f"ticket entry must be an object, got {ticket!r}")
     required = {
@@ -334,8 +481,8 @@ def require_ticket_shape(ticket: Any) -> dict[str, Any]:
             f"ticket {ticket.get('number', '?')}: missing implementationPlans",
         )
     number = ticket["number"]
-    if not isinstance(number, int) or isinstance(number, bool):
-        raise InputError(f"ticket {number!r}: number must be an integer")
+    if type(number) is not int or number <= 0:
+        raise InputError(f"ticket {number!r}: number must be a positive integer")
     if not isinstance(ticket["title"], str) or not isinstance(ticket["itemRef"], str):
         raise InputError(f"ticket {number}: title and itemRef must be strings")
     if not isinstance(ticket["itemId"], str) or not ticket["itemId"]:
@@ -351,7 +498,7 @@ def require_ticket_shape(ticket: Any) -> dict[str, Any]:
         not isinstance(project_priority, str) or not project_priority
     ):
         raise InputError(f"ticket {number}: projectPriority must be a string or null")
-    return ticket
+    return cast(TicketPayload, ticket)
 
 
 def has_current_user_assignment(ticket: Any, current_user: str) -> bool:
@@ -368,38 +515,39 @@ def has_current_user_assignment(ticket: Any, current_user: str) -> bool:
     )
 
 
-def parse_claim_marker(value: str) -> dict[str, Any]:
+def parse_claim_marker(value: str) -> ClaimMarker:
     try:
         marker = json.loads(value)
     except json.JSONDecodeError as error:
         raise InputError("claim marker must be a JSON object") from error
+    target = marker.get("status", marker.get("label")) if isinstance(marker, dict) else None
     if (
         not isinstance(marker, dict)
         or set(marker) not in ({"status", "requiresAssignment"}, {"label", "requiresAssignment"})
         or not isinstance(marker["requiresAssignment"], bool)
-        or not isinstance(marker.get("status", marker.get("label")), str)
-        or not marker.get("status", marker.get("label"))
+        or not isinstance(target, str)
+        or not target.strip()
     ):
         raise InputError("claim marker requires exactly one non-empty status or label and requiresAssignment boolean")
-    return marker
+    return ClaimMarker("status" if "status" in marker else "label", target, marker["requiresAssignment"])
 
 
-def matches_claim_marker(ticket: dict[str, Any], marker: dict[str, Any]) -> bool:
-    if "status" in marker:
-        return ticket.get("projectStatus") == marker["status"]
+def matches_claim_marker(ticket: Mapping[str, Any], marker: ClaimMarker) -> bool:
+    if marker.field == "status":
+        return ticket.get("projectStatus") == marker.value
     labels = ticket.get("labels")
-    return isinstance(labels, list) and marker["label"] in labels
+    return isinstance(labels, list) and marker.value in labels
 
 
-def is_active_claim(ticket: dict[str, Any], marker: dict[str, Any], current_user: str) -> bool:
+def is_active_claim(ticket: Mapping[str, Any], marker: ClaimMarker, current_user: str) -> bool:
     return matches_claim_marker(ticket, marker) and (
-        not marker["requiresAssignment"]
+        not marker.requires_assignment
         or has_current_user_assignment(ticket, current_user)
     )
 
 
 def matches_issue_policy(
-    pull_request: dict[str, Any], issue_closure: str, *, retained_claim: bool,
+    pull_request: PullRequest, issue_closure: str, *, retained_claim: bool,
 ) -> bool:
     return pull_request.get("closesIssue") is True or (
         pull_request.get("linksIssue") is True
@@ -413,7 +561,7 @@ def matches_issue_policy(
 def parse_replan_request(value: Any, number: Any) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise InputError(f"ticket {number}: replanRequest must be an object")
-    result = {
+    result: dict[str, Any] = {
         field: nonempty_string(
             value.get(field),
             f"replanRequest.{field}",
@@ -451,7 +599,7 @@ def parse_replan_request(value: Any, number: Any) -> dict[str, Any]:
 
 
 def parse_implementation_plan_chain(
-    ticket: dict[str, Any],
+    ticket: TicketPayload,
     number: Any,
 ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
     values = ticket.get("implementationPlans")
@@ -593,48 +741,51 @@ def parse_implementation_plan_chain(
     return plans, active
 
 
-def analyze_common_ticket(
-    ticket: dict[str, Any],
+def parse_ticket(
+    ticket: TicketPayload,
     priorities: tuple[str, ...],
     *,
     require_execution_pr_fields: bool,
-) -> dict[str, Any]:
+) -> Ticket:
     number = ticket["number"]
     priority_rank, priority_error = project_priority_rank(
         ticket["projectPriority"],
         priorities,
     )
-    return {
-        "assignees": assignee_values(ticket["assignees"], number),
-        "labels": string_values(ticket["labels"], "labels", number),
-        "blockers": string_values(ticket["blockerRefs"], "blockerRefs", number),
-        "openDescendants": string_values(
+    return Ticket(
+        state=str(ticket["state"]).upper(),
+        status=ticket["projectStatus"],
+        scope_parent=ticket.get("scopeParent") is True,
+        assignees=assignee_values(ticket["assignees"], number),
+        labels=string_values(ticket["labels"], "labels", number),
+        blockers=string_values(ticket["blockerRefs"], "blockerRefs", number),
+        open_descendants=string_values(
             ticket["openDescendants"],
             "openDescendants",
             number,
         ),
-        "pullRequests": pull_request_values(
+        pull_requests=pull_request_values(
             ticket["openPullRequests"],
             number,
             require_execution_fields=require_execution_pr_fields,
         ),
-        "projectPosition": parse_project_position(
+        position=parse_project_position(
             ticket["projectPosition"],
             number,
         ),
-        "priorityRank": priority_rank,
-        "errors": [priority_error] if priority_error is not None else [],
-        "exclusions": ["item is parked"] if ticket["parked"] else [],
-    }
+        priority_rank=priority_rank,
+        errors=[priority_error] if priority_error is not None else [],
+        exclusions=["item is parked"] if ticket["parked"] else [],
+    )
 
 
 def analyze_ticket(
-    ticket: dict[str, Any],
+    ticket: TicketPayload,
     *,
     agent_work_label: str,
     current_user: str,
     planning_status: str,
-    claim_marker: dict[str, Any],
+    claim_marker: ClaimMarker,
     needs_triage_label: str,
     human_work_label: str,
     epic_label: str,
@@ -642,31 +793,29 @@ def analyze_ticket(
     repository: str,
     base_branch: str,
     issue_closure: str,
-) -> dict[str, Any]:
+) -> Contender:
     number = ticket["number"]
-    common = analyze_common_ticket(
+    common = parse_ticket(
         ticket,
         priorities,
         require_execution_pr_fields=True,
     )
-    assignees = common["assignees"]
-    labels = common["labels"]
-    blockers = common["blockers"]
-    open_descendants = common["openDescendants"]
-    pull_requests = common["pullRequests"]
-    project_position = common["projectPosition"]
-    priority_rank = common["priorityRank"]
-    project_status = ticket["projectStatus"]
+    assignees = common.assignees
+    labels = common.labels
+    blockers = common.blockers
+    open_descendants = common.open_descendants
+    pull_requests = cast(list[ExecutionPullRequest], common.pull_requests)
+    project_status = common.status
     assigned_to_current_user = current_user in assignees
     marker_matches = matches_claim_marker(ticket, claim_marker)
-    active_claim = is_active_claim(ticket, claim_marker, current_user)
-    errors = common["errors"]
-    exclusions = common["exclusions"]
+    active_claim = marker_matches and (not claim_marker.requires_assignment or assigned_to_current_user)
+    errors = common.errors
+    exclusions = common.exclusions
     if agent_work_label not in labels:
         exclusions.append(f"missing {agent_work_label} label")
     if human_work_label in labels or needs_triage_label in labels:
         exclusions.append("conflicting execution role labels")
-    if epic_label in labels or ticket.get("scopeParent") is True:
+    if epic_label in labels or common.scope_parent:
         exclusions.append("epic cannot be ready for agent implementation")
 
     implementation_plans, implementation_plan = parse_implementation_plan_chain(
@@ -769,6 +918,7 @@ def analyze_ticket(
         elif not retained_pr_matches_report:
             exclusions.append(f"{planning_status} requeue lacks verified retained PR evidence")
     if valid_autonomous_replan_report:
+        assert prior_plan is not None and replan_request is not None
         replan_revisions = [
             plan for plan in implementation_plans
             if plan["revision"] > prior_plan["revision"]
@@ -776,13 +926,15 @@ def analyze_ticket(
         plan_is_usable = bool(replan_revisions) and plan_is_usable
         if not replan_revisions and (project_status != planning_status or marker_matches):
             exclusions.append("implementation plan awaits a verified replan revision")
-        if any(
-            plan["replanRequest"] != replan_request["permalink"]
-            for plan in replan_revisions
+        revision = min(replan_revisions, key=lambda plan: plan["revision"], default=None)
+        report_link = replan_request["permalink"]
+        if revision is not None and (
+            revision["replanRequest"] != report_link
+            or any(plan["replanRequest"] not in (None, report_link) for plan in replan_revisions)
         ):
             exclusions.append("active plan revision does not link the verified replan report")
 
-    if str(ticket["state"]).upper() != "OPEN":
+    if common.state != "OPEN":
         exclusions.append("not open")
     if project_status != planning_status and not marker_matches:
         errors.append(
@@ -797,20 +949,20 @@ def analyze_ticket(
     other_assignees = [assignee for assignee in assignees if assignee != current_user]
     if other_assignees:
         exclusions.append(f"assigned to {other_assignees}")
-    if marker_matches and claim_marker["requiresAssignment"] and not assignees:
+    if marker_matches and claim_marker.requires_assignment and not assignees:
         exclusions.append("claim marker without an assignee")
 
     wrong_target_pull_requests = [
         pull_request for pull_request in own_linked_pull_requests
         if (
-            pull_request["baseRepository"] != repository
+            pull_request["baseRepository"].casefold() != repository.casefold()
             or pull_request["baseRefName"] != base_branch
         )
     ]
     resumable_pull_requests = [
         pull_request for pull_request in own_linked_pull_requests
         if (
-            pull_request["baseRepository"] == repository
+            pull_request["baseRepository"].casefold() == repository.casefold()
             and pull_request["baseRefName"] == base_branch
         )
     ]
@@ -849,6 +1001,7 @@ def analyze_ticket(
             f"{[pull_request['url'] for pull_request in pull_requests]}",
         )
 
+    action: ExecutionAction
     if active_claim:
         action = "resume-pr" if resumable_pull_requests else "resume-implementation"
     elif project_status == planning_status:
@@ -863,44 +1016,44 @@ def analyze_ticket(
         action = "resume-pr" if resumable_pull_requests else "resume-implementation"
     return {
         "ticket": ticket,
-        "priorityRank": priority_rank,
-        "projectPosition": project_position,
+        "priorityRank": common.priority_rank,
+        "projectPosition": common.position,
         "assignedToCurrentUser": assigned_to_current_user,
         "activeClaim": active_claim,
+        "preservedReplan": valid_autonomous_replan_report and retained_pr_matches_report,
         "resumeAction": action,
+        "resolutionMode": "afk",
         "errors": errors,
         "exclusions": exclusions,
     }
 
 
 def analyze_role_ticket(
-    ticket: dict[str, Any],
+    ticket: TicketPayload,
     *,
     agent_work_label: str,
     needs_triage_label: str,
     epic_label: str,
     human_work_label: str,
     priorities: tuple[str, ...],
-) -> dict[str, Any]:
-    common = analyze_common_ticket(
+) -> RoleAnalysis:
+    common = parse_ticket(
         ticket,
         priorities,
         require_execution_pr_fields=False,
     )
-    assignees = common["assignees"]
-    labels = common["labels"]
-    blockers = common["blockers"]
-    open_descendants = common["openDescendants"]
-    pull_requests = common["pullRequests"]
-    project_position = common["projectPosition"]
-    priority_rank = common["priorityRank"]
+    assignees = common.assignees
+    labels = common.labels
+    blockers = common.blockers
+    open_descendants = common.open_descendants
+    pull_requests = common.pull_requests
 
-    errors = common["errors"]
-    exclusions = common["exclusions"]
+    errors = common.errors
+    exclusions = common.exclusions
     blocker_reasons: list[str] = []
-    if str(ticket["state"]).upper() != "OPEN":
+    if common.state != "OPEN":
         exclusions.append("not open")
-    is_epic = epic_label in labels or ticket.get("scopeParent") is True
+    is_epic = epic_label in labels or common.scope_parent
     is_agent_work = agent_work_label in labels
     is_human_work = human_work_label in labels
     needs_triage = needs_triage_label in labels
@@ -910,8 +1063,8 @@ def analyze_role_ticket(
     if is_epic and is_agent_work:
         exclusions.append("epic cannot be ready for agent implementation")
 
-    role: str | None = None
-    action: str | None = None
+    role: Role | None = None
+    action: RoleAction | None = None
     if not exclusions:
         if is_human_work:
             role = "human-epic" if is_epic else "human"
@@ -938,8 +1091,8 @@ def analyze_role_ticket(
 
     return {
         "ticket": ticket,
-        "priorityRank": priority_rank,
-        "projectPosition": project_position,
+        "priorityRank": common.priority_rank,
+        "projectPosition": common.position,
         "role": role,
         "action": action,
         "blockerReasons": blocker_reasons,
@@ -949,7 +1102,7 @@ def analyze_role_ticket(
 
 
 def parse_wayfinder_parent(
-    ticket: dict[str, Any],
+    ticket: TicketPayload,
     *,
     map_label: str,
     authorized_statuses: tuple[str, ...],
@@ -1002,7 +1155,7 @@ def parse_wayfinder_reconciliation(
         raise InputError(
             f"ticket {number}: wayfinderReconciliation.markerVersion must be 1",
         )
-    result = {
+    result: dict[str, Any] = {
         field: nonempty_string(
             value.get(field),
             f"wayfinderReconciliation.{field}",
@@ -1093,7 +1246,7 @@ def parse_wayfinder_reconciliation(
 
 
 def analyze_wayfinder_ticket(
-    ticket: dict[str, Any],
+    ticket: TicketPayload,
     *,
     agent_work_label: str,
     current_user: str,
@@ -1103,20 +1256,20 @@ def analyze_wayfinder_ticket(
     configuration_digest: str,
     wayfinder_map_label: str,
     wayfinder_child_labels: dict[str, str],
-) -> dict[str, Any]:
+) -> WayfinderAnalysis:
     number = ticket["number"]
-    common = analyze_common_ticket(
+    common = parse_ticket(
         ticket,
         priorities,
         require_execution_pr_fields=False,
     )
-    assignees = common["assignees"]
-    labels = common["labels"]
-    blockers = common["blockers"]
-    open_descendants = common["openDescendants"]
-    pull_requests = common["pullRequests"]
-    errors = common["errors"]
-    exclusions = common["exclusions"]
+    assignees = common.assignees
+    labels = common.labels
+    blockers = common.blockers
+    open_descendants = common.open_descendants
+    pull_requests = common.pull_requests
+    errors = common.errors
+    exclusions = common.exclusions
 
     if agent_work_label not in labels:
         exclusions.append(f"missing {agent_work_label} label")
@@ -1146,7 +1299,7 @@ def analyze_wayfinder_ticket(
 
     assigned_to_current_user = current_user in assignees
     if reconciliation is not None:
-        if ticket["projectStatus"] not in recovery_statuses:
+        if common.status not in recovery_statuses:
             exclusions.append("not in an authorized Wayfinder recovery status")
         if reconciliation["mapNumber"] != parent_number:
             raise InputError(
@@ -1156,7 +1309,7 @@ def analyze_wayfinder_ticket(
             exclusions.append(
                 "Wayfinder reconciliation is not assigned only to current user",
             )
-        if str(ticket["state"]).upper() not in ("OPEN", "CLOSED"):
+        if common.state not in ("OPEN", "CLOSED"):
             exclusions.append("Wayfinder reconciliation issue state is unknown")
         if pull_requests:
             exclusions.append(
@@ -1165,9 +1318,11 @@ def analyze_wayfinder_ticket(
             )
         return {
             "ticket": ticket,
-            "priorityRank": common["priorityRank"],
-            "projectPosition": common["projectPosition"],
+            "priorityRank": common.priority_rank,
+            "projectPosition": common.position,
             "assignedToCurrentUser": assigned_to_current_user,
+            "activeClaim": False,
+            "preservedReplan": False,
             "resumeAction": "resume-wayfinder-reconciliation",
             "wayfinderType": ticket_type,
             "resolutionMode": "afk",
@@ -1175,9 +1330,9 @@ def analyze_wayfinder_ticket(
             "exclusions": exclusions,
         }
 
-    if ticket["projectStatus"] != planning_status:
+    if common.status != planning_status:
         exclusions.append(f"not in {planning_status!r}")
-    if str(ticket["state"]).upper() != "OPEN":
+    if common.state != "OPEN":
         exclusions.append("not open")
     other_assignees = [assignee for assignee in assignees if assignee != current_user]
     if other_assignees:
@@ -1192,7 +1347,7 @@ def analyze_wayfinder_ticket(
             f"{[pull_request['url'] for pull_request in pull_requests]}",
         )
 
-    resolution_mode = "afk"
+    resolution_mode: ResolutionMode = "afk"
     if ticket_type in ("prototype", "grilling"):
         resolution_mode = "hitl"
     elif ticket_type == "task":
@@ -1216,9 +1371,11 @@ def analyze_wayfinder_ticket(
 
     return {
         "ticket": ticket,
-        "priorityRank": common["priorityRank"],
-        "projectPosition": common["projectPosition"],
+        "priorityRank": common.priority_rank,
+        "projectPosition": common.position,
         "assignedToCurrentUser": assigned_to_current_user,
+        "activeClaim": False,
+        "preservedReplan": False,
         "resumeAction": "resume-wayfind" if assigned_to_current_user else "wayfind",
         "wayfinderType": ticket_type,
         "resolutionMode": resolution_mode,
@@ -1227,7 +1384,7 @@ def analyze_wayfinder_ticket(
     }
 
 
-def ticket_rank(item: dict[str, Any]) -> tuple[int, float, int]:
+def ticket_rank(item: RankedTicket) -> tuple[int, float, int]:
     return (
         item["priorityRank"],
         item["projectPosition"],
@@ -1235,8 +1392,42 @@ def ticket_rank(item: dict[str, Any]) -> tuple[int, float, int]:
     )
 
 
-def main() -> int:
-    args = parse_args()
+def claim_rank(item: Contender) -> int:
+    if item["resumeAction"] in IMPLEMENTATION_ACTIONS:
+        return 0
+    if item["preservedReplan"]:
+        return 1
+    if item["resumeAction"] == "resume-wayfinder-reconciliation":
+        return 3
+    return 2
+
+
+def assert_postconditions(output: RankOutput, mode: str) -> None:
+    implementation_claims = sum(entry["action"] in IMPLEMENTATION_ACTIONS for entry in output["claims"])
+    assert implementation_claims + len(output["blockedClaims"]) <= output["claimLimit"]
+    assert all(entry["action"] in ("resume-pr", "claim", "plan", "wayfind")
+               for entry in output["candidates"])
+    assert all(entry["action"] not in ("plan", "wayfind") for entry in output["claims"])
+    action_numbers = [
+        entry["ticket"]["number"]
+        for entry in [
+            *output["stoppedItems"], *output["claims"], *output["candidates"],
+            *output["triageCandidates"], *output["humanActions"], *output["parkedBlocked"],
+            *output.get("wayfinderHumanFrontier", []), *output.get("wayfinderClaimedHitl", []),
+        ]
+    ]
+    assert len(action_numbers) == len(set(action_numbers))
+    assert mode == "drain" or not (
+        output.get("wayfinderHumanFrontier") or output.get("wayfinderClaimedHitl")
+    )
+    if "selectedWayfinderTicket" in output:
+        assert [
+            entry["ticket"]["number"] for entry in [*output["claims"], *output["candidates"]]
+        ] == [output["selectedWayfinderTicket"]]
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
     try:
         payload = json.load(sys.stdin)
         if not isinstance(payload, list):
@@ -1244,6 +1435,8 @@ def main() -> int:
 
         claim_marker = parse_claim_marker(args.claim_marker)
         priorities = tuple(args.priorities)
+        if any(not priority.strip() for priority in priorities):
+            raise InputError("project priorities must be non-empty")
         if len(set(priorities)) != len(priorities):
             raise InputError("project priorities must be unique")
         wayfinder_labels = configured_wayfinder_labels(args)
@@ -1261,6 +1454,8 @@ def main() -> int:
             args.in_progress_status,
             args.done_status,
         )
+        if any(not status.strip() for status in statuses):
+            raise InputError("project statuses must be non-empty")
         if len(set(statuses)) != len(statuses):
             raise InputError("project statuses must be unique")
         role_labels = (
@@ -1269,7 +1464,7 @@ def main() -> int:
             args.human_work_label,
             args.agent_work_label,
         )
-        if any(not label for label in role_labels):
+        if any(not label.strip() for label in role_labels):
             raise InputError("role labels must be non-empty")
         if len(set(role_labels)) != len(role_labels):
             raise InputError("role labels must be unique")
@@ -1277,8 +1472,13 @@ def main() -> int:
             set(role_labels) & set(wayfinder_labels.values())
         ):
             raise InputError("Wayfinder labels cannot overlap existing role labels")
-        if not args.configuration_digest:
-            raise InputError("configuration digest must be a non-empty string")
+        if claim_marker.field == "status" and claim_marker.value in (args.planning_status, args.done_status):
+            raise InputError("claim marker status cannot match planning or done status")
+        if claim_marker.field == "label" and claim_marker.value in (*role_labels, *(wayfinder_labels or {}).values()):
+            raise InputError("claim marker label cannot match a role or Wayfinder label")
+        for field in ("current_user", "repository", "configuration_digest", "base_branch"):
+            if not getattr(args, field).strip():
+                raise InputError(f"--{field.replace('_', '-')} must be a non-empty string")
         if args.wayfinder_ticket is not None:
             if args.wayfinder_ticket <= 0:
                 raise InputError("Wayfinder ticket must be a positive integer")
@@ -1292,21 +1492,22 @@ def main() -> int:
             raise InputError("max claims must be a positive integer")
 
         seen_numbers: set[int] = set()
-        execution_analyses: list[dict[str, Any]] = []
-        wayfinder_analyses: list[dict[str, Any]] = []
-        role_analyses: list[dict[str, Any]] = []
-        stopped_items: list[dict[str, Any]] = []
-        invalid_unclaimed: list[dict[str, Any]] = []
-        invalid_claimed: list[dict[str, Any]] = []
-        invalid_planning_claimed: list[dict[str, Any]] = []
+        execution_analyses: list[Contender] = []
+        wayfinder_analyses: list[WayfinderAnalysis] = []
+        role_analyses: list[RoleAnalysis] = []
+        stopped_items: list[StoppedItem] = []
+        invalid_unclaimed: list[RejectedTicket] = []
+        invalid_claimed: list[RejectedTicket] = []
+        invalid_planning_claimed: list[RejectedTicket] = []
         for raw_ticket in payload:
             number = raw_ticket.get("number") if isinstance(raw_ticket, dict) else None
             if isinstance(number, int) and not isinstance(number, bool):
                 if number in seen_numbers:
                     raise InputError(f"duplicate ticket number {number}")
                 seen_numbers.add(number)
-            if isinstance(raw_ticket, dict):
-                labels = raw_ticket.get("labels")
+            try:
+                ticket = require_ticket_shape(raw_ticket)
+                labels = ticket["labels"]
                 if isinstance(labels, list) and all(isinstance(label, str) for label in labels):
                     human_frontier = (
                         raw_ticket.get("projectStatus") == args.planning_status
@@ -1318,14 +1519,11 @@ def main() -> int:
                         or has_current_user_assignment(raw_ticket, args.current_user)
                     ):
                         stopped_items.append({
-                            "ticket": raw_ticket,
+                            "ticket": ticket,
                             "action": "stop-preserve",
                             "reasons": [f"missing {args.agent_work_label} label; human restoration required"],
                         })
                         continue
-            try:
-                ticket = require_ticket_shape(raw_ticket)
-                labels = ticket["labels"]
                 has_wayfinder_map_label = (
                     wayfinder_labels is not None
                     and isinstance(labels, list)
@@ -1341,7 +1539,7 @@ def main() -> int:
                     )
                 )
                 if has_wayfinder_map_label:
-                    invalid = {
+                    invalid: RejectedTicket = {
                         "number": ticket["number"],
                         "reasons": [
                             (
@@ -1351,7 +1549,7 @@ def main() -> int:
                             ),
                         ],
                     }
-                    if is_wayfinder and has_current_user_assignment(
+                    if has_current_user_assignment(
                         ticket,
                         args.current_user,
                     ):
@@ -1359,6 +1557,11 @@ def main() -> int:
                     else:
                         invalid_unclaimed.append(invalid)
                 elif is_wayfinder:
+                    assert wayfinder_labels is not None
+                    if ticket["assignees"] == [] and is_active_claim(
+                        ticket, claim_marker, args.current_user,
+                    ):
+                        raise InputError("Wayfinder child has an active claim marker without an assignee")
                     if isinstance(labels, list) and any(label in labels for label in (
                         args.human_work_label, args.needs_triage_label, args.epic_label,
                     )):
@@ -1397,7 +1600,7 @@ def main() -> int:
                     )
                     if (
                         has_current_user_assignment(ticket, args.current_user)
-                        and args.human_work_label not in labels
+                        and (args.human_work_label not in labels or args.agent_work_label in labels)
                     ):
                         invalid_planning_claimed.append({
                             "number": ticket["number"],
@@ -1434,6 +1637,7 @@ def main() -> int:
                     and not matches_claim_marker(raw_ticket, claim_marker)
                     and isinstance(raw_ticket.get("labels"), list)
                     and args.human_work_label in raw_ticket["labels"]
+                    and args.agent_work_label not in raw_ticket["labels"]
                 )
                 is_wayfinder_claim = (
                     isinstance(raw_ticket, dict)
@@ -1523,7 +1727,7 @@ def main() -> int:
             for item in role_analyses
             if not item["errors"] and not item["exclusions"]
         ]
-        selection_pool = [*eligible, *eligible_wayfinder]
+        selection_pool: list[Contender] = [*eligible, *eligible_wayfinder]
         if args.wayfinder_ticket is not None:
             selected = [
                 item
@@ -1547,7 +1751,7 @@ def main() -> int:
                     [
                         item["ticket"]["number"]
                         for item in selection_pool
-                        if (item["assignedToCurrentUser"] or item.get("activeClaim", False))
+                        if (item["assignedToCurrentUser"] or item["activeClaim"])
                         and item["ticket"]["number"] != args.wayfinder_ticket
                     ]
                     + [
@@ -1575,16 +1779,16 @@ def main() -> int:
             item
             for item in selection_pool
             if (
-                (item["assignedToCurrentUser"] or item.get("activeClaim", False))
+                (item["assignedToCurrentUser"] or item["activeClaim"])
                 and (
                     args.mode == "next"
-                    or item.get("resolutionMode", "afk") == "afk"
+                    or item["resolutionMode"] == "afk"
                 )
             )
         ]
         claimed.sort(
             key=lambda item: (
-                CLAIM_ACTION_RANK.get(item["resumeAction"], 2),
+                claim_rank(item),
                 *ticket_rank(item),
             ),
         )
@@ -1620,10 +1824,10 @@ def main() -> int:
             (
                 item
                 for item in selection_pool
-                if not item["assignedToCurrentUser"] and not item.get("activeClaim", False)
+                if not item["assignedToCurrentUser"] and not item["activeClaim"]
                 and (
                     args.mode == "next"
-                    or item.get("resolutionMode", "afk") == "afk"
+                    or item["resolutionMode"] == "afk"
                 )
             ),
             key=lambda item: (
@@ -1670,13 +1874,6 @@ def main() -> int:
             ),
             key=ticket_rank,
         )
-        ready_epics = sorted(
-            (
-                item for item in eligible_roles
-                if item["action"] == "close-epic" and not item["blockerReasons"]
-            ),
-            key=ticket_rank,
-        )
         human_actions = sorted(
             (
                 item for item in eligible_roles
@@ -1709,7 +1906,7 @@ def main() -> int:
             ),
             key=ticket_rank,
         )
-        output = {
+        output: RankOutput = {
             "claimLimit": args.max_claims,
             "stoppedItems": stopped_items,
             "blockedClaims": blocked_claims,
@@ -1734,21 +1931,15 @@ def main() -> int:
             "triageCandidates": [
                 {
                     "ticket": item["ticket"],
-                    "action": item["action"],
+                    "action": "triage",
                 }
                 for item in triage_candidates
             ],
-            "readyEpics": [
-                {
-                    "ticket": item["ticket"],
-                    "action": item["action"],
-                }
-                for item in ready_epics
-            ],
+            "readyEpics": [],
             "humanActions": [
                 {
                     "ticket": item["ticket"],
-                    "action": item["action"],
+                    "action": "perform-human-work",
                 }
                 for item in human_actions
             ],
@@ -1781,6 +1972,7 @@ def main() -> int:
             ]
         if args.wayfinder_ticket is not None:
             output["selectedWayfinderTicket"] = args.wayfinder_ticket
+        assert_postconditions(output, args.mode)
         print(json.dumps(output, indent=2, sort_keys=True))
         return 0
     except (InputError, json.JSONDecodeError) as error:

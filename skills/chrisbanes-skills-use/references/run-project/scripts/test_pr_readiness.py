@@ -1,68 +1,86 @@
 #!/usr/bin/env python3
 """CLI tests for the PR readiness readback, using recorded `gh api` fixtures."""
 
+import importlib.util
+import io
 import json
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from typing import cast
 
 
 SCRIPT = Path(__file__).with_name("pr_readiness.py")
 FIXTURES = Path(__file__).with_name("fixtures") / "pr_readiness"
 HEAD = "2b3f4316216ddca87989f33b0056ab7057d5c758"
-# Serves queued responses in order and records each call's arguments.
-FAKE_GH = f"""#!{sys.executable}
-import json, os, sys
-path = os.environ["FAKE_GH_STATE"]
-with open(path) as handle:
-    state = json.load(handle)
-response = state["responses"][len(state["argv"])]
-state["argv"].append(sys.argv[1:])
-with open(path, "w") as handle:
-    json.dump(state, handle)
-if "__exit__" in response:
-    sys.stderr.write("HTTP 502")
-    sys.exit(response["__exit__"])
-print(json.dumps(response))
-"""
+SPEC = importlib.util.spec_from_file_location("pr_readiness", SCRIPT)
+assert SPEC and SPEC.loader
+PR_READINESS = importlib.util.module_from_spec(SPEC)
+sys.path.insert(0, str(SCRIPT.parent))
+try:
+    SPEC.loader.exec_module(PR_READINESS)
+finally:
+    sys.path.pop(0)
 
 
 def fixture(name):
-    return json.loads((FIXTURES / f"{name}.json").read_text())
+    data = json.loads((FIXTURES / f"{name}.json").read_text())
+    if name == "pre_open":
+        data["data"]["repository"]["pullRequest"]["comments"]["pageInfo"] = {
+            "hasPreviousPage": False,
+        }
+    return data
 
 
 class PrReadinessTests(unittest.TestCase):
-    def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
-        gh = self.root / "bin" / "gh"
-        gh.parent.mkdir()
-        gh.write_text(FAKE_GH)
-        gh.chmod(0o755)
-        self.env = {
-            **os.environ,
-            "PATH": f"{gh.parent}{os.pathsep}{os.environ['PATH']}",
-            "FAKE_GH_STATE": str(self.root / "state.json"),
-        }
+    def run_script(self, mode, *responses, repository="acme/repo"):
+        self.argv = []
 
-    def run_script(self, mode, *responses):
-        state = self.root / "state.json"
-        state.write_text(json.dumps({"responses": list(responses), "argv": []}))
-        result = subprocess.run(
-            [sys.executable, str(SCRIPT), mode, "--repository", "acme/repo", "--pr", "42"],
-            capture_output=True,
-            text=True,
-            env=self.env,
-            timeout=20,
-        )
-        self.argv = json.loads(state.read_text())["argv"]
-        for call in self.argv:
-            self.assertEqual(call[0], "api")
-        return result
+        def run_command(command, *, capture_output, text, timeout):
+            self.assertEqual(["gh", "api"], command[:2])
+            self.assertTrue(capture_output and text)
+            self.assertEqual(timeout, 60)
+            response = responses[len(self.argv)]
+            self.argv.append(command[1:])
+            if "__exit__" in response:
+                return subprocess.CompletedProcess(command, response["__exit__"], "", "HTTP 502")
+            return subprocess.CompletedProcess(command, 0, json.dumps(response), "")
+
+        args = [mode, "--repository", repository, "--pr", "42"]
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            try:
+                code = PR_READINESS.main(args, run_command=run_command)
+            except SystemExit as error:
+                code = cast(int, error.code)
+        return subprocess.CompletedProcess(args, code, stdout.getvalue(), stderr.getvalue())
+
+    def test_cli_uses_gh_and_prints_readiness_json(self):
+        with tempfile.TemporaryDirectory() as directory:
+            gh = Path(directory) / "gh"
+            gh.write_text(f"#!/bin/sh\ncat <<'JSON'\n{json.dumps(fixture('post_merged'))}\nJSON\n")
+            gh.chmod(0o755)
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT), "post", "--repository", "acme/repo", "--pr", "42"],
+                env={**os.environ, "PATH": f"{directory}{os.pathsep}{os.environ['PATH']}"},
+                capture_output=True, text=True, timeout=20,
+            )
+        self.assertEqual(self.output(result)["state"], "MERGED")
+
+    def test_all_run_project_commands_start_in_isolated_python(self):
+        for name in ("pr_readiness.py", "watch_project.py", "rank_tickets.py"):
+            with self.subTest(script=name):
+                result = subprocess.run(
+                    [sys.executable, "-I", str(SCRIPT.with_name(name)), "--help"],
+                    capture_output=True, text=True, timeout=20,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("usage:", result.stdout)
+                self.assertEqual(result.stderr, "")
 
     def output(self, result):
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -110,6 +128,12 @@ class PrReadinessTests(unittest.TestCase):
         self.assertEqual(out["baseDrift"]["behindBy"], 0)
         self.assertEqual(out["baseDrift"]["overlap"], [])
 
+    def test_pre_reports_unknown_overlap_when_an_ahead_base_has_no_file_list(self):
+        for compare in ({"ahead_by": 3}, {"ahead_by": 3, "files": None}):
+            with self.subTest(compare=compare):
+                out = self.output(self.run_script("pre", fixture("pre_open"), compare))
+                self.assertEqual(out["baseDrift"], {"behindBy": 3, "overlap": None})
+
     def test_pre_reports_unknown_overlap_when_the_compare_may_be_truncated(self):
         compare = fixture("compare_current")
         compare["ahead_by"] = 400
@@ -152,12 +176,128 @@ class PrReadinessTests(unittest.TestCase):
         pr = fixture("pre_open")
         rollup = pr["data"]["repository"]["pullRequest"]["commits"]["nodes"][0]["commit"]
         nodes = rollup["statusCheckRollup"]["contexts"]["nodes"]
-        nodes.insert(0, {"__typename": "CheckRun", "name": "check", "status": "COMPLETED",
-                         "conclusion": "FAILURE", "isRequired": True})
+        failure = {"__typename": "CheckRun", "name": "check", "status": "COMPLETED",
+                   "conclusion": "FAILURE", "isRequired": True}
+        pending = {**failure, "status": "IN_PROGRESS", "conclusion": None}
+        nodes[:0] = [pending, failure]
+        for order in ([pending, failure], [failure, pending]):
+            with self.subTest(order=order):
+                nodes[:2] = order
+                out = self.output(self.run_script("pre", pr, fixture("compare_current")))
+                self.assertEqual(out["checks"]["required"], {"check": "FAILURE"})
 
+    def test_pre_reports_truncated_checks_before_reading_rollup_state(self):
+        pr = fixture("pre_open")
+        commit = pr["data"]["repository"]["pullRequest"]["commits"]["nodes"][0]["commit"]
+        commit["statusCheckRollup"] = {"contexts": {"pageInfo": {"hasNextPage": True}}}
+
+        result = self.run_script("pre", pr)
+
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(
+            result.stderr,
+            "pr_readiness: ReadinessError: more than 100 check contexts; read them directly\n",
+        )
+
+    def test_pre_rejects_non_object_codex_marker_payload_and_review(self):
+        for payload, message in (
+            ('[]', "must be a JSON object"),
+            ('{"code_review": ["invalid"]}', "must contain a code_review object"),
+        ):
+            with self.subTest(payload=payload):
+                pr = fixture("pre_open")
+                comment = pr["data"]["repository"]["pullRequest"]["comments"]["nodes"][0]
+                comment["body"] = f"<!-- codex-review-state:v1 {payload} -->"
+                result = self.run_script("pre", pr)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stdout, "")
+                self.assertIn(message, result.stderr)
+
+    def test_pre_reports_invalid_json_in_a_codex_marker(self):
+        pr = fixture("pre_open")
+        comment = pr["data"]["repository"]["pullRequest"]["comments"]["nodes"][0]
+        comment["body"] = "<!-- codex-review-state:v1 {invalid} -->"
+        result = self.run_script("pre", pr)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("invalid Codex review marker JSON", result.stderr)
+
+    def test_pre_preserves_marker_with_no_code_review(self):
+        pr = fixture("pre_open")
+        comment = pr["data"]["repository"]["pullRequest"]["comments"]["nodes"][0]
+        comment["body"] = "<!-- codex-review-state:v1 {} -->"
         out = self.output(self.run_script("pre", pr, fixture("compare_current")))
+        self.assertEqual(out["codexReview"], {
+            "status": None, "commit": None, "currentHead": False, "unresolvedFindings": None,
+        })
 
-        self.assertEqual(out["checks"]["required"], {"check": "FAILURE"})
+    def test_pre_finds_a_codex_marker_on_an_earlier_page(self):
+        recent = fixture("pre_open")
+        comments = recent["data"]["repository"]["pullRequest"]["comments"]
+        comments.update(nodes=[{"author": None}],
+                        pageInfo={"hasPreviousPage": True, "startCursor": "page-1"})
+        earlier = fixture("pre_open")
+        out = self.output(self.run_script("pre", recent, earlier, fixture("compare_current")))
+        self.assertEqual(out["codexReview"]["commit"], HEAD)
+        self.assertTrue(out["codexReview"]["currentHead"])
+        self.assertIn("hasPreviousPage", " ".join(self.argv[0]))
+        self.assertIn("comments(last: 100, before: $before)", " ".join(self.argv[1]))
+        self.assertIn("before=page-1", self.argv[1])
+
+    def test_pre_returns_null_after_searching_all_comment_pages_without_a_marker(self):
+        recent = fixture("pre_open")
+        older = fixture("pre_open")
+        recent["data"]["repository"]["pullRequest"]["comments"] = {
+            "nodes": [{"author": None}], "pageInfo": {"hasPreviousPage": True, "startCursor": "first"},
+        }
+        older["data"]["repository"]["pullRequest"]["comments"]["nodes"] = [{"author": None}]
+        out = self.output(self.run_script("pre", recent, older, fixture("compare_current")))
+        self.assertIsNone(out["codexReview"])
+        self.assertEqual(out["baseDrift"], {"behindBy": 0, "overlap": []})
+        self.assertEqual(len(self.argv), 3)
+
+    def test_codex_review_distinguishes_absent_marker_from_unknown_history(self):
+        def unexpected_request(*args, **kwargs):
+            self.fail("unexpected request for an older page")
+
+        for page_info, expected in (
+            ({"hasPreviousPage": False}, None),
+            ({"hasPreviousPage": True}, PR_READINESS.CommentHistory.UNKNOWN),
+            ({}, PR_READINESS.CommentHistory.UNKNOWN),
+        ):
+            with self.subTest(page_info=page_info):
+                result = PR_READINESS.codex_review(
+                    unexpected_request, "acme", "repo", 42, {"nodes": [], "pageInfo": page_info}, HEAD,
+                )
+                self.assertIs(result, expected)
+
+    def test_pre_keeps_readiness_facts_if_comment_pagination_cannot_finish(self):
+        recent = fixture("pre_open")
+        recent["data"]["repository"]["pullRequest"]["comments"] = {
+            "nodes": [{"author": None}], "pageInfo": {"hasPreviousPage": True, "startCursor": "first"},
+        }
+        for older in (recent, {"__exit__": 1}):
+            with self.subTest(older=older):
+                out = self.output(self.run_script("pre", recent, older, fixture("compare_current")))
+                self.assertIsNone(out["codexReview"])
+                self.assertEqual(out["checks"]["required"], {"check": "SUCCESS"})
+                self.assertEqual(out["mergeable"], "MERGEABLE")
+                self.assertEqual(out["baseDrift"], {"behindBy": 0, "overlap": []})
+
+    def test_pre_rejects_an_empty_head_commit_connection(self):
+        pr = fixture("pre_open")
+        pr["data"]["repository"]["pullRequest"]["commits"]["nodes"] = []
+        result = self.run_script("pre", pr)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("PR returned no head commit", result.stderr)
+
+    def test_rejects_a_repository_with_an_extra_path_segment(self):
+        result = self.run_script("pre", repository="acme/repo/extra")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("--repository must be owner/name", result.stderr)
+        self.assertEqual(self.argv, [])
 
     def test_truncated_labels_and_project_items_report_null(self):
         pr = fixture("pre_open")

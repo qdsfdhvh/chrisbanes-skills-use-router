@@ -14,12 +14,33 @@ import json
 import re
 import subprocess
 import sys
-from typing import Any
+from enum import Enum
+from functools import partial
+from pathlib import Path
+from typing import Any, Callable, TypedDict
 from urllib.parse import quote
+
+
+if __name__ == "__main__":
+    # Isolated and safe-path invocations omit the script's directory.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from _github import (
+    CommandRunner,
+    GitHubError,
+    gh_api,
+    graphql,
+    parse_check_context,
+    parse_check_rollup,
+)
+
 
 CODEX_AUTHOR = {"__typename": "Bot", "login": "chatgpt-codex-connector"}
 PASSING = ("SUCCESS", "NEUTRAL", "SKIPPED")
-CODEX_MARKER = re.compile(r"<!--\s*codex-review-state:v1\s+(\{.*?\})\s*-->", re.S)
+PENDING = ("EXPECTED", "IN_PROGRESS", "PENDING", "QUEUED", "REQUESTED", "WAITING")
+NON_FAILURE = (*PASSING, *PENDING)
+CODEX_MARKER = re.compile(r"<!--\s*codex-review-state:v1\s+(.*?)\s*-->", re.S)
+COMMENT_PAGE_LIMIT = 10
 # The compare API lists at most 300 files; a full page may be truncated.
 COMPARE_FILE_LIMIT = 300
 
@@ -38,6 +59,11 @@ def contexts(required: bool) -> str:
   }}
 """
 
+
+COMMENT_FIELDS = """
+        pageInfo { hasPreviousPage startCursor }
+        nodes { author { __typename login } body }
+"""
 
 PRE_QUERY = """
 query($owner: String!, $name: String!, $pr: Int!) {
@@ -60,14 +86,25 @@ query($owner: String!, $name: String!, $pr: Int!) {
         pageInfo { hasNextPage }
         nodes { path changeType }
       }
-      comments(last: 100) { nodes { author { __typename login } body } }
+      comments(last: 100) { %s }
       commits(last: 1) {
         nodes { commit { oid statusCheckRollup { state %s } } }
       }
     }
   }
 }
-""" % contexts(required=True)
+""" % (COMMENT_FIELDS, contexts(required=True))
+
+OLDER_COMMENTS_QUERY = """
+query($owner: String!, $name: String!, $pr: Int!, $before: String!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $pr) {
+      headRefOid
+      comments(last: 100, before: $before) { %s }
+    }
+  }
+}
+""" % COMMENT_FIELDS
 
 POST_QUERY = """
 query($owner: String!, $name: String!, $pr: Int!, $status: String!) {
@@ -100,65 +137,107 @@ class ReadinessError(Exception):
     pass
 
 
-def gh(*args: str) -> Any:
-    try:
-        result = subprocess.run(
-            ["gh", "api", *args], capture_output=True, text=True, timeout=60
-        )
-    except (OSError, subprocess.TimeoutExpired) as error:
-        raise ReadinessError(f"cannot run gh: {error}") from error
-    if result.returncode != 0:
-        raise ReadinessError(f"gh exited {result.returncode}: {result.stderr.strip()}")
-    try:
-        response = json.loads(result.stdout)
-    except json.JSONDecodeError as error:
-        raise ReadinessError(f"gh returned invalid JSON: {error}") from error
-    if isinstance(response, dict) and response.get("errors"):
-        raise ReadinessError(f"GraphQL error: {json.dumps(response['errors'])}")
-    return response
+class CheckReadiness(TypedDict):
+    rollup: str
+    required: dict[str, str]
+    otherNotPassing: dict[str, str]
 
 
-def pull_request(query: str, owner: str, name: str, number: int, **extra: str) -> dict:
-    args = ["graphql", "-f", f"query={query}", "-f", f"owner={owner}",
-            "-f", f"name={name}", "-F", f"pr={number}"]
-    for key, value in extra.items():
-        args += ["-f", f"{key}={value}"]
-    pr = ((gh(*args).get("data") or {}).get("repository") or {}).get("pullRequest")
+class CodexReview(TypedDict):
+    status: str | None
+    commit: str | None
+    currentHead: bool
+    unresolvedFindings: bool | None
+
+
+class CommentHistory(Enum):
+    UNKNOWN = "unknown"
+
+
+class BaseDrift(TypedDict):
+    behindBy: int
+    overlap: list[str] | None
+
+
+class ClosingIssue(TypedDict):
+    repository: str
+    number: int
+    state: str
+
+
+class PreClosingIssue(ClosingIssue):
+    labels: list[str] | None
+
+
+class ProjectStatus(TypedDict):
+    project: int
+    status: str | None
+
+
+class PostClosingIssue(ClosingIssue):
+    stateReason: str | None
+    projectStatus: list[ProjectStatus] | None
+
+
+class PreReadiness(TypedDict):
+    state: str
+    head: str
+    headRef: str
+    baseRef: str
+    draft: bool
+    mergeable: str
+    mergeStateStatus: str
+    reviewDecision: str | None
+    closingIssues: list[PreClosingIssue] | None
+    unresolvedThreads: int | None
+    checks: CheckReadiness | None
+    codexReview: CodexReview | None
+    baseDrift: BaseDrift | None
+
+
+class PostReadiness(TypedDict):
+    state: str
+    mergeCommit: str | None
+    mergeCommitChecks: CheckReadiness | None
+    closingIssues: list[PostClosingIssue] | None
+
+
+def pull_request(
+    request: Callable[..., Any], query: str, owner: str, name: str, number: int, **extra: str,
+) -> dict[str, Any]:
+    response = request(query, owner=owner, name=name, pr=number, **extra)
+    pr = ((response.get("data") or {}).get("repository") or {}).get("pullRequest")
     if not pr:
         raise ReadinessError(f"pull request #{number} not found")
     return pr
 
 
-def checks(rollup: dict | None) -> dict | None:
+def checks(value: dict[str, Any] | None) -> CheckReadiness | None:
     """Summarize a statusCheckRollup; None when the commit has no checks."""
+    rollup = parse_check_rollup(value)
     if rollup is None:
         return None
-    contexts = rollup["contexts"]
+    contexts = rollup.contexts
     if contexts["pageInfo"]["hasNextPage"]:
         raise ReadinessError("more than 100 check contexts; read them directly")
     required: dict[str, str] = {}
     not_passing: dict[str, str] = {}
     for node in contexts["nodes"]:
-        if node["__typename"] == "CheckRun":
-            name = node["name"]
-            state = node["conclusion"] or node["status"]
-        else:
-            name, state = node["context"], node["state"]
-        if node.get("isRequired"):
-            # Same-named required checks report the worst result, not the last.
-            if required.get(name) in PASSING or name not in required:
+        context = parse_check_context(node)
+        name, state = context.name, context.state
+        if context.required:
+            previous = required.get(name)
+            if (
+                previous is None or previous in PASSING
+                or (previous in PENDING and state not in NON_FAILURE)
+            ):
                 required[name] = state
         elif state not in PASSING:
             not_passing[name] = state
-    return {"rollup": rollup["state"], "required": required, "otherNotPassing": not_passing}
+    return {"rollup": rollup.state, "required": required, "otherNotPassing": not_passing}
 
 
-def codex_review(comments: list[dict], head: str) -> dict | None:
-    """Latest Codex code-review state marker, or None when absent.
-
-    shortcut: reads only the last 100 PR comments; page back if the edited
-    summary comment ever falls outside them.
-    """
+def codex_review_marker(comments: list[dict[str, Any]], head: str) -> CodexReview | None:
     for comment in reversed(comments):
         # Only the app's bot account; a user login can imitate the name.
         if comment.get("author") != CODEX_AUTHOR:
@@ -166,7 +245,15 @@ def codex_review(comments: list[dict], head: str) -> dict | None:
         match = CODEX_MARKER.search(comment.get("body") or "")
         if not match:
             continue
-        review = json.loads(match.group(1)).get("code_review") or {}
+        try:
+            payload = json.loads(match.group(1))
+        except json.JSONDecodeError as error:
+            raise ReadinessError(f"invalid Codex review marker JSON: {error}") from error
+        if not isinstance(payload, dict):
+            raise ReadinessError("Codex review marker must be a JSON object")
+        review = payload.get("code_review") or {}
+        if not isinstance(review, dict):
+            raise ReadinessError("Codex review marker must contain a code_review object")
         return {
             "status": review.get("status"),
             "commit": review.get("commit_sha"),
@@ -176,18 +263,56 @@ def codex_review(comments: list[dict], head: str) -> dict | None:
     return None
 
 
-def base_drift(owner: str, name: str, pr: dict) -> dict:
+def codex_review(
+    request: Callable[..., Any], owner: str, name: str, number: int,
+    comments: dict[str, Any] | None, head: str,
+) -> CodexReview | CommentHistory | None:
+    """Return the latest marker, confirmed absence, or unknown comment history."""
+    seen_cursors = set()
+    for page in range(COMMENT_PAGE_LIMIT):
+        if not isinstance(comments, dict):
+            return CommentHistory.UNKNOWN
+        nodes = comments.get("nodes")
+        if not isinstance(nodes, list) or any(not isinstance(node, dict) for node in nodes):
+            return CommentHistory.UNKNOWN
+        review = codex_review_marker(nodes, head)
+        if review is not None:
+            return review
+        info = comments.get("pageInfo")
+        if isinstance(info, dict) and info.get("hasPreviousPage") is False:
+            return None
+        if not isinstance(info, dict) or info.get("hasPreviousPage") is not True:
+            return CommentHistory.UNKNOWN
+        cursor = info.get("startCursor")
+        if not isinstance(cursor, str) or not cursor or cursor in seen_cursors:
+            return CommentHistory.UNKNOWN
+        if page + 1 == COMMENT_PAGE_LIMIT:
+            return CommentHistory.UNKNOWN
+        seen_cursors.add(cursor)
+        try:
+            older_pr = pull_request(request, OLDER_COMMENTS_QUERY, owner, name, number, before=cursor)
+        except (ReadinessError, AttributeError):
+            return CommentHistory.UNKNOWN
+        if not isinstance(older_pr, dict) or older_pr.get("headRefOid") != head:
+            return CommentHistory.UNKNOWN
+        comments = older_pr.get("comments")
+    return CommentHistory.UNKNOWN
+
+
+def base_drift(request: Callable[..., Any], owner: str, name: str, pr: dict[str, Any]) -> BaseDrift:
     """Files the base changed since the PR's merge base that the PR also changes.
 
     shortcut: uses the merge base, a conservative superset of the base the PR's
     CI ran against; switch to the CI run's base if updates become too frequent.
     """
-    compare = gh(
+    compare = request(
         f"repos/{owner}/{name}/compare/"
         f"{pr['headRefOid']}...{quote(pr['baseRefName'], safe='')}"
     )
     behind = compare["ahead_by"]
-    files = compare.get("files") or []
+    files = compare.get("files")
+    if files is None:
+        return {"behindBy": behind, "overlap": None if behind else []}
     changed = {f["filename"] for f in files} | {
         f["previous_filename"] for f in files if f.get("previous_filename")
     }
@@ -206,21 +331,26 @@ def base_drift(owner: str, name: str, pr: dict) -> dict:
     }
 
 
-def names(labels: dict) -> list[str] | None:
+def names(labels: dict[str, Any]) -> list[str] | None:
     """Label names, or None when more labels exist than were read."""
     if labels["pageInfo"]["hasNextPage"]:
         return None
     return [label["name"] for label in labels["nodes"]]
 
 
-def pre(owner: str, name: str, number: int) -> dict:
-    pr = pull_request(PRE_QUERY, owner, name, number)
-    commit = pr["commits"]["nodes"][0]["commit"]
+def pre(
+    request: Callable[..., Any], compare: Callable[..., Any], owner: str, name: str, number: int,
+) -> PreReadiness:
+    pr = pull_request(request, PRE_QUERY, owner, name, number)
+    commits = pr["commits"]["nodes"]
+    if not commits:
+        raise ReadinessError("PR returned no head commit; rerun")
+    commit = commits[0]["commit"]
     if commit["oid"] != pr["headRefOid"]:
         raise ReadinessError("head changed during the read; rerun")
     closing = pr["closingIssuesReferences"]
     threads = pr["reviewThreads"]
-    return {
+    result: PreReadiness = {
         "state": pr["state"],
         "head": pr["headRefOid"],
         "headRef": pr["headRefName"],
@@ -238,13 +368,22 @@ def pre(owner: str, name: str, number: int) -> dict:
             not t["isResolved"] for t in threads["nodes"]
         ),
         "checks": checks(commit["statusCheckRollup"]),
-        "codexReview": codex_review(pr["comments"]["nodes"], pr["headRefOid"]),
-        "baseDrift": base_drift(owner, name, pr) if pr["state"] == "OPEN" else None,
+        "codexReview": None,
+        "baseDrift": None,
     }
+    review = codex_review(request, owner, name, number, pr["comments"], result["head"])
+    # Both absent and unknown reviews retain the CLI's null readback.
+    if isinstance(review, dict):
+        result["codexReview"] = review
+    if result["state"] == "OPEN":
+        result["baseDrift"] = base_drift(compare, owner, name, pr)
+    return result
 
 
-def post(owner: str, name: str, number: int, status_field: str) -> dict:
-    pr = pull_request(POST_QUERY, owner, name, number, status=status_field)
+def post(
+    request: Callable[..., Any], owner: str, name: str, number: int, status_field: str,
+) -> PostReadiness:
+    pr = pull_request(request, POST_QUERY, owner, name, number, status=status_field)
     closing = pr["closingIssuesReferences"]
     merge_commit = pr["mergeCommit"]
     return {
@@ -264,7 +403,10 @@ def post(owner: str, name: str, number: int, status_field: str) -> dict:
     }
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(
+    argv: list[str] | None = None, *,
+    run_command: CommandRunner = subprocess.run,
+) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("pre", "post"))
     parser.add_argument("--repository", required=True, help="owner/name")
@@ -273,13 +415,22 @@ def main(argv: list[str] | None = None) -> int:
                         help="Project Status field name (post mode)")
     args = parser.parse_args(argv)
     owner, _, name = args.repository.partition("/")
-    if not owner or not name:
+    if not owner.strip() or not name.strip() or "/" in name:
         parser.error("--repository must be owner/name")
+    def invoke(api: Callable[..., Any], *positional: str, **variables: str | int) -> Any:
+        try:
+            return api(run_command, 60, *positional, **variables)
+        except GitHubError as error:
+            raise ReadinessError(str(error)) from error
+        except subprocess.TimeoutExpired as error:
+            raise ReadinessError(f"cannot run gh: {error}") from error
+
+    request = partial(invoke, graphql)
     try:
         if args.mode == "pre":
-            result = pre(owner, name, args.pr)
+            result = pre(request, partial(invoke, gh_api), owner, name, args.pr)
         else:
-            result = post(owner, name, args.pr, args.status_field)
+            result = post(request, owner, name, args.pr, args.status_field)
     except (ReadinessError, KeyError, TypeError, IndexError, ValueError) as error:
         print(f"pr_readiness: {type(error).__name__}: {error}", file=sys.stderr)
         return 1

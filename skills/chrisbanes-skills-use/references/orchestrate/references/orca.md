@@ -17,7 +17,9 @@ prompts, verify branch protection on the default branch. A worker held at a
 permission prompt also needs the user; refuse one only with
 `orca orchestration deny`.
 
-1. **Rebuild.** Read the bound Run with `orca orchestration run-current`.
+1. **Rebuild.** Resolve [repository facts](../DOC.md#repository-defaults) from
+   the trusted default branch and the skill defaults. Read the bound Run with
+   `orca orchestration run-current`.
    On verified first use, run `run-create --objective "<repository> lead"`
    and record its ID in the ledger. A replacement lead takes the recorded
    Run over with `run-use --id <runId>` and moves each active worker's and
@@ -36,11 +38,16 @@ permission prompt also needs the user; refuse one only with
    the parent, start each worker with
    `orca orchestration worker-start --run <runId> --task-title "<task ID> <summary>"`
    plus `--spec-file <brief> --worktree new-child --name <task-slug>`,
-   `--base-branch origin/<default>`, the selected `--agent`, `--model` and
-   `--effort`, and `--keep-open`. With no remote use the local default. The
-   worker's worktree is grouped under the lead's, and its branch takes the
-   worktree name. Record the dispatch, task, terminal and workspace IDs
-   verbatim. Never rerun a failed, blocked or `outcome_unknown` start;
+   the selected `--agent`, `--model` and `--effort`, and `--keep-open`. For code
+   work, pass `--base-branch origin/<default>` or use the local default with no
+   remote. For investigations, pass `--base-branch <recorded SHA>` from
+   [admission](workflow/admission.md), using the local default's recorded SHA
+   when there is no remote and no revision was requested. For fork PRs, follow
+   the [pre-provisioning fetch](workflow/admission.md#admit-work). Hold launch
+   if the commit is absent from Orca's launch repository. The worker's worktree
+   is grouped under the lead's, and its branch takes the worktree name.
+   Record the dispatch, task, terminal and workspace IDs verbatim.
+   Never rerun a failed, blocked or `outcome_unknown` start;
    follow the recovery commands it prints. A blocked start is live, so wait
    for the user or `worker-stop` it before retrying with `--retry-of`. On a
    lost reply, search `worker-list` and `task-list` for the task ID. With a
@@ -54,22 +61,24 @@ permission prompt also needs the user; refuse one only with
    `orca orchestration reply --id <message ID>`; otherwise it holds edits.
 3. **Message.** A worker hands back with `worker_done` and the handback line,
    which settles its Task and wakes the lead. Verify the sender terminal
-   against the row and read details with `worker-read`. Continue or nudge
-   the worker with `orca orchestration send --to dispatch:<dispatch ID>`,
+   against the row and read details with `worker-read`. Read investigation
+   answers and evidence from the `worker_done` handback. For an investigation
+   HEAD mismatch, send the blocker handback with `orca orchestration ask` and
+   keep the Task held. Continue or nudge the worker with
+   `orca orchestration send --to dispatch:<dispatch ID>`,
    putting the task ID and any occurrence key in the subject. A live worker
    receives it as mail. A finished worker gets a follow-up Task in its
    terminal; record the new task and dispatch IDs. `unverifiable` liveness
    does not authorize sending, and never message an agent with
    `orca terminal send`. A lost or duplicated message resumes the existing row from evidence. Missing activity evidence
    is unknown, never proof of silence. End the lead turn after dispatch.
-4. **Review.** Start the reviewer as its own worker with a different
-   `--agent` or `--model`, `--worktree new-child` and
-   `--base-branch <reviewed SHA>`, so it reads the exact head in its own
-   worktree under the lead's. Its brief says it is read-only, and its
-   verdict arrives in `worker_done`. For re-checks, send the incremental diff
-   to `dispatch:<reviewer dispatch ID>`. If it is unavailable, start a fresh
-   reviewer with the earlier findings and the original inputs. If the needed
-   agent, evidence or reviewer is unavailable, hold push and merge.
+4. **Review.** Follow the [review workflow](workflow/review.md). Start the
+   reviewer with a different `--agent` or `--model`, `--worktree new-child`
+   and `--base-branch <reviewed SHA>`. Provision a new reviewer and worktree at
+   the repaired SHA for each recheck. Tell the reviewer to run checks in its
+   own provisioned worktree. Use `orca orchestration ask` for relay requests
+   and `orca orchestration reply --id <message ID>` for responses. Receive
+   the verdict in `worker_done` and read its record with `worker-read`.
 5. **Watch.** Orca offers workers no PR watch, so the worker follows
    [Shepherd's](../../shepherd/DOC.md) polling procedure and leaves merging
    to the lead.
@@ -83,7 +92,8 @@ permission prompt also needs the user; refuse one only with
    `orca automations list --json`. Create each missing wake with
    `orca automations create --name <stable name> --trigger weekdays --time <HH:MM>`,
    plus `--timezone <IANA zone> --provider <agent>` and
-   `--workspace id:<lead worktree ID> --fresh-session`. Its `--prompt` only
+   `--workspace id:<lead worktree ID> --fresh-session`. Use the configured
+   or user-approved times and timezone. Its `--prompt` only
    runs `orca orchestration send --to run:<runId> --subject "wake <stable name>"`.
    Verify `enabled`, `timezone` and `nextRunAt` with `orca automations show`,
    because a disabled automation still reports `nextRunAt`. Record both IDs.
@@ -112,6 +122,10 @@ permission prompt also needs the user; refuse one only with
    worktrees and branches in place. On abandonment, run `worker-stop` with
    `--dispatch <id>` and keep the worktree and branch. On `stop_unknown`,
    inspect `worker-show` and hold.
+   After a completed investigation, release the investigator's dispatch, then
+   remove only its eligible scratch worktree using the same command and readback.
+   Keep a shared checkout in place. Record pending cleanup for an ineligible
+   scratch checkout or if release or removal fails.
 
 Before real tasks, run the [disposable pre-trial checks](pre-trial-checks.md)
 with these commands, and record outcomes for the installed `orca --version`.

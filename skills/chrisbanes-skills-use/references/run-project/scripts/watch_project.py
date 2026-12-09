@@ -9,13 +9,96 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import subprocess
 import sys
 import time
 from collections import deque
+from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any
+from pathlib import Path
+from typing import Any, Callable, Literal, TypedDict
 from urllib.parse import urlparse
+
+
+if __name__ == "__main__":
+    # Isolated and safe-path invocations omit the script's directory.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from _github import (
+    CheckRollup,
+    CommandRunner,
+    GitHubError,
+    graphql,
+    parse_check_context,
+    parse_check_rollup,
+)
+
+
+def now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+@dataclass(frozen=True)
+class WatchRuntime:
+    now: Callable[[], datetime] = now
+    sleep: Callable[[float], None] = time.sleep
+    run_command: CommandRunner = subprocess.run
+
+
+class CheckRunFingerprint(TypedDict):
+    type: Literal["CheckRun"]
+    name: str
+    status: str
+    conclusion: str | None
+
+
+class StatusContextFingerprint(TypedDict):
+    type: Literal["StatusContext"]
+    context: str
+    state: str
+
+
+class ChecksFingerprint(TypedDict):
+    checks: str | None
+    check_contexts: dict[str, CheckRunFingerprint | StatusContextFingerprint]
+
+
+class PullRequestFingerprint(ChecksFingerprint):
+    state: str
+    sha: str
+    base: str
+    review: str | None
+    review_id: str | None
+    comment_id: str | None
+    mergeable: str
+
+
+class Fingerprint(TypedDict):
+    item: dict[str, dict[str, Any]]
+    pullRequest: dict[str, PullRequestFingerprint]
+    issue: dict[str, dict[str, Any]]
+
+
+class RateLimit(TypedDict):
+    cost: int
+    remaining: int
+    resetAt: str
+
+
+class Observation(TypedDict):
+    fingerprint: Fingerprint
+    rate: RateLimit | None
+
+
+RecordKind = Literal["item", "pullRequest", "issue"]
+
+
+class Change(TypedDict):
+    kind: RecordKind
+    key: str
+    fields: list[str]
+
 
 ITEMS_QUERY = """
 query($id: ID!, $status: String!, $after: String) {
@@ -87,7 +170,7 @@ PR_CHECK_FIELDS = """
   }
 """
 ISSUE_FIELDS = "comments(last: 1) { nodes { id updatedAt } }"
-KINDS = ("item", "pullRequest", "issue")
+KINDS: tuple[RecordKind, ...] = ("item", "pullRequest", "issue")
 
 
 class WatchError(RuntimeError):
@@ -106,38 +189,27 @@ def repository_query(prs: list[int], issues: list[int], *, checks_only: bool = F
     )
 
 
-def seconds_left(deadline: datetime | None) -> float:
+def seconds_left(runtime: WatchRuntime, deadline: datetime | None) -> float:
     """Subprocess timeout: at most 60s, never past the deadline."""
     if deadline is None:
         return 60.0
-    return max(1.0, min(60.0, (deadline - now()).total_seconds()))
+    return max(1.0, min(60.0, (deadline - runtime.now()).total_seconds()))
 
 
-def graphql(query: str, deadline: datetime | None, **variables: str) -> dict[str, Any]:
-    command = ["gh", "api", "graphql", "-f", f"query={query}"]
-    for key, value in variables.items():
-        command += ["-f", f"{key}={value}"]
+def read_graphql(runtime: WatchRuntime, query: str, deadline: datetime | None, **variables: str) -> dict[str, Any]:
     try:
-        result = subprocess.run(
-            command, capture_output=True, text=True, timeout=seconds_left(deadline)
-        )
+        response = graphql(runtime.run_command, seconds_left(runtime, deadline), query, **variables)
     except subprocess.TimeoutExpired as error:
         raise WatchError(f"gh timed out after {error.timeout:g}s") from error
-    except OSError as error:
-        raise WatchError(f"cannot run gh: {error}") from error
-    if result.returncode != 0:
-        raise WatchError(f"gh exited {result.returncode}: {result.stderr.strip()}")
-    try:
-        response = json.loads(result.stdout)
-    except json.JSONDecodeError as error:
-        raise WatchError(f"gh returned invalid JSON: {error}") from error
-    if not isinstance(response, dict) or response.get("errors") or "data" not in response:
+    except GitHubError as error:
+        raise WatchError(str(error)) from error
+    if not isinstance(response, dict) or "data" not in response:
         errors = response.get("errors") if isinstance(response, dict) else response
         raise WatchError(f"GraphQL error: {json.dumps(errors)}")
     return response["data"]
 
 
-def await_budget(rate: dict[str, Any], deadline: datetime | None) -> bool:
+def await_budget(runtime: WatchRuntime, rate: RateLimit, deadline: datetime | None) -> bool:
     """Sleep out an exhausted rate budget before the next request.
 
     Returns False when the deadline arrives first. Without a deadline there is
@@ -145,13 +217,13 @@ def await_budget(rate: dict[str, Any], deadline: datetime | None) -> bool:
     """
     if rate["remaining"] >= rate["cost"]:
         return True
-    reset_in = (parse_time(rate["resetAt"]) - now()).total_seconds()
+    reset_in = (parse_time(rate["resetAt"]) - runtime.now()).total_seconds()
     if reset_in <= 0:
         return True
     if deadline is None:
         raise WatchError(f"rate limit exhausted until {rate['resetAt']}")
-    left = max(0.0, (deadline - now()).total_seconds())
-    time.sleep(min(reset_in, left))
+    left = max(0.0, (deadline - runtime.now()).total_seconds())
+    runtime.sleep(min(reset_in, left))
     return reset_in < left
 
 
@@ -181,7 +253,7 @@ def parent_query(node_ids: list[str], cursors: dict[str, str]) -> tuple[str, dic
             + " ".join(aliases) + " }", {**variables, **cursors})
 
 
-def fetch_parent(args: argparse.Namespace, deadline: datetime | None) -> dict[str, Any] | None:
+def fetch_parent(runtime: WatchRuntime, args: argparse.Namespace, deadline: datetime | None) -> dict[str, Any] | None:
     """Read every descendant and transitive blocker, including closed nodes."""
     pending = deque([args.parent_id])
     prefetched = {}
@@ -215,10 +287,10 @@ def fetch_parent(args: argparse.Namespace, deadline: datetime | None) -> dict[st
                             batch.append(candidate)
                             if len(batch) == PARENT_BATCH_SIZE:
                                 break
-                if limits and not await_budget(limits[-1], deadline):
+                if limits and not await_budget(runtime, limits[-1], deadline):
                     return None
                 query, variables = parent_query(batch, cursors)
-                data = graphql(query, deadline, **variables)
+                data = read_graphql(runtime, query, deadline, **variables)
                 limits.append(data["rateLimit"])
                 for index, identity in enumerate(batch):
                     prefetched[identity] = data.get(f"node{index}")
@@ -249,6 +321,7 @@ def fetch_parent(args: argparse.Namespace, deadline: datetime | None) -> dict[st
                     seen_cursors[name].add(info["endCursor"])
                 else:
                     raise WatchError(f"issue {node_id}: incomplete {name} pagination")
+        assert metadata is not None  # The connection loop reads the issue before processing its pages.
         repository = metadata["repository"]["nameWithOwner"]
         url = urlparse(metadata["url"])
         prefix = f"/{repository}/issues/"
@@ -284,7 +357,7 @@ def fetch_parent(args: argparse.Namespace, deadline: datetime | None) -> dict[st
     return {"records": records, "limits": limits}
 
 
-def check_rollup(record: Any, number: int, pr_id: Any, head: Any) -> dict[str, Any] | None:
+def check_rollup(record: Any, number: int, pr_id: Any, head: Any) -> CheckRollup | None:
     """Validate the PR and selected commit before accepting a page."""
     if (not isinstance(record, dict) or record.get("number") != number
             or not isinstance(pr_id, str) or not pr_id or record.get("id") != pr_id
@@ -296,29 +369,32 @@ def check_rollup(record: Any, number: int, pr_id: Any, head: Any) -> dict[str, A
     commit = commits[0]["commit"]
     if commit["oid"] != head:
         raise WatchError(f"PR {number}: selected commit does not match PR head")
-    return commit["statusCheckRollup"]
+    return parse_check_rollup(commit["statusCheckRollup"])
 
 
 def fetch_checks(
+    runtime: WatchRuntime,
     number: int, record: Any, owner: str, name: str,
-    limits: list[dict[str, Any]], deadline: datetime | None,
-) -> dict[str, Any] | None:
+    limits: list[RateLimit], deadline: datetime | None,
+) -> ChecksFingerprint | None:
     """Collect every check context on one observed head, or stop at the deadline."""
     pr_id = record.get("id") if isinstance(record, dict) else None
     head = record.get("headRefOid") if isinstance(record, dict) else None
     rollup = check_rollup(record, number, pr_id, head)
     if rollup is None:
         return {"checks": None, "check_contexts": {}}
-    state = rollup["state"]
+    state = rollup.state
     if not isinstance(state, str) or not state:
         raise WatchError(f"PR {number}: incomplete check rollup")
     total = None
-    contexts = {}
+    contexts: dict[str, CheckRunFingerprint | StatusContextFingerprint] = {}
     seen_cursors = set()
     while True:
-        if rollup is None or rollup["state"] != state:
+        if rollup is None or rollup.state != state:
             raise WatchError(f"PR {number}: check rollup changed during pagination")
-        connection = rollup["contexts"]
+        connection = rollup.contexts
+        if "totalCount" not in connection:
+            raise KeyError("totalCount")
         count = connection["totalCount"]
         if type(count) is not int or count < 0:
             raise WatchError(f"PR {number}: invalid check context count")
@@ -330,25 +406,24 @@ def fetch_checks(
             raise WatchError(f"PR {number}: incomplete check contexts")
         for node in nodes:
             context_id = node["id"]
-            kind = node["__typename"]
             if not isinstance(context_id, str) or not context_id or context_id in contexts:
                 raise WatchError(f"PR {number}: missing or duplicate check context identity")
-            if kind == "CheckRun":
-                fields = ("name", "status")
-            elif kind == "StatusContext":
-                fields = ("context", "state")
+            try:
+                context = parse_check_context(node, strict=True)
+            except ValueError as error:
+                raise WatchError(f"PR {number}: {error}") from error
+            if context.kind == "CheckRun":
+                contexts[context_id] = {
+                    "type": "CheckRun", "name": context.name, "status": context.state,
+                    "conclusion": context.conclusion,
+                }
             else:
-                raise WatchError(f"PR {number}: unknown check context type")
-            if any(not isinstance(node[field], str) or not node[field] for field in fields):
-                raise WatchError(f"PR {number}: incomplete check context")
-            context = {"type": kind, **{field: node[field] for field in fields}}
-            if kind == "CheckRun":
-                conclusion = node["conclusion"]
-                if conclusion is not None and (not isinstance(conclusion, str) or not conclusion):
-                    raise WatchError(f"PR {number}: invalid check run conclusion")
-                context["conclusion"] = conclusion
-            contexts[context_id] = context
+                contexts[context_id] = {
+                    "type": "StatusContext", "context": context.name, "state": context.state,
+                }
         info = connection["pageInfo"]
+        if "endCursor" not in info:
+            raise KeyError("endCursor")
         cursor = info["endCursor"]
         more = info["hasNextPage"]
         if cursor is not None and (not isinstance(cursor, str) or not cursor or cursor in seen_cursors):
@@ -358,10 +433,10 @@ def fetch_checks(
         if more is not True or not nodes or len(contexts) >= total or cursor is None:
             raise WatchError(f"PR {number}: incomplete check context pagination")
         seen_cursors.add(cursor)
-        if (deadline is not None and now() >= deadline) or not await_budget(limits[-1], deadline):
+        if (deadline is not None and runtime.now() >= deadline) or not await_budget(runtime, limits[-1], deadline):
             return None
-        data = graphql(repository_query([number], [], checks_only=True), deadline,
-                       owner=owner, name=name, checkAfter=cursor)
+        data = read_graphql(runtime, repository_query([number], [], checks_only=True), deadline,
+                            owner=owner, name=name, checkAfter=cursor)
         limits.append(data["rateLimit"])
         records = data.get("repository")
         record = records.get(f"pr{number}") if isinstance(records, dict) else None
@@ -369,68 +444,99 @@ def fetch_checks(
 
 
 def fetch(
-    args: argparse.Namespace, deadline: datetime | None = None, *, replacement_prs: list[int] | None = None
-) -> dict[str, Any] | None:
+    runtime: WatchRuntime,
+    args: argparse.Namespace, deadline: datetime | None = None, *,
+    replacement_prs: list[int] | None = None, replacement_issues: list[int] | None = None,
+) -> Observation | None:
     """Return the complete scope graph plus watched repository records.
 
-    `replacement_prs` limits a board-preserving snapshot to selected PRs.
+    Passing `replacement_prs` skips the board read and fetches only the supplied
+    PRs and `replacement_issues`.
     `rate` aggregates cost and remaining budget within the latest rate window.
     Returns None if the deadline arrives while waiting out the rate budget.
     """
-    pr_only = replacement_prs is not None
-    prs = replacement_prs if pr_only else args.pr
+    targeted = replacement_prs is not None
+    prs = replacement_prs if targeted else args.pr
+    issues = (replacement_issues or []) if targeted else args.issue
     pages: list[dict[str, Any]] = []
-    parent = fetch_parent(args, deadline) if args.parent_id and not pr_only else None
-    if args.parent_id and not pr_only and parent is None:
+    parent = fetch_parent(runtime, args, deadline) if args.parent_id and not targeted else None
+    if args.parent_id and not targeted and parent is None:
         return None
     after = ""
-    while not pr_only and not args.parent_id:
+    seen_cursors = set()
+    seen_items = set()
+    while not targeted and not args.parent_id:
         variables = {"id": args.project_id, "status": args.status_field}
         if after:
             variables["after"] = after
-        if pages and not await_budget(pages[-1]["rateLimit"], deadline):
+        if pages and not await_budget(runtime, pages[-1]["rateLimit"], deadline):
             return None
-        data = graphql(ITEMS_QUERY, deadline, **variables)
+        data = read_graphql(runtime, ITEMS_QUERY, deadline, **variables)
         pages.append(data)
         items = (data.get("node") or {}).get("items")
         if items is None:
             raise WatchError(f"Project {args.project_id} returned no items")
-        if not items["pageInfo"]["hasNextPage"]:
+        nodes = items["nodes"]
+        if not isinstance(nodes, list):
+            raise WatchError(f"Project {args.project_id}: incomplete items page")
+        for node in nodes:
+            item_id = node.get("id") if isinstance(node, dict) else None
+            if not isinstance(item_id, str) or not item_id or item_id in seen_items:
+                raise WatchError(f"Project {args.project_id}: missing or duplicate item identity")
+            seen_items.add(item_id)
+        info = items["pageInfo"]
+        more = info["hasNextPage"]
+        cursor = info["endCursor"]
+        if cursor is not None and (not isinstance(cursor, str) or not cursor or cursor in seen_cursors):
+            raise WatchError(f"Project {args.project_id}: invalid item cursor")
+        if more is False:
             break
-        after = items["pageInfo"]["endCursor"]
+        if more is not True or cursor is None or not nodes:
+            raise WatchError(f"Project {args.project_id}: incomplete item pagination")
+        seen_cursors.add(cursor)
+        after = cursor
     repo = None
-    checks = {}
-    limits = [*(parent["limits"] if parent else []), *(page["rateLimit"] for page in pages)]
-    issues = [] if pr_only else args.issue
+    checks: dict[str, ChecksFingerprint] = {}
+    limits: list[RateLimit] = [*(parent["limits"] if parent else []), *(page["rateLimit"] for page in pages)]
     if prs or issues:
         owner, _, name = args.repository.partition("/")
-        if limits and not await_budget(limits[-1], deadline):
+        if limits and not await_budget(runtime, limits[-1], deadline):
             return None
-        repo = graphql(
+        repo = read_graphql(
+            runtime,
             repository_query(prs, issues), deadline, owner=owner, name=name
         )
         records = repo.get("repository")
         if not isinstance(records, dict):
             raise WatchError(f"repository {args.repository} not found")
+        for number in issues:
+            if not isinstance(records.get(f"issue{number}"), dict):
+                raise WatchError(f"issue{number} not found")
         limits.append(repo["rateLimit"])
         for number in dict.fromkeys(prs):
-            fields = fetch_checks(number, records.get(f"pr{number}"), owner, name, limits, deadline)
+            fields = fetch_checks(runtime, number, records.get(f"pr{number}"), owner, name, limits, deadline)
             if fields is None:
                 return None
             checks[f"pr{number}"] = fields
-    reset_at = max(parse_time(r["resetAt"]) for r in limits)
-    window = [r for r in limits if parse_time(r["resetAt"]) == reset_at]
-    rate = {"cost": sum(r["cost"] for r in window),
-            "remaining": min(r["remaining"] for r in window),
-            "resetAt": reset_at.isoformat()}
-    return {"pages": pages, "repository": repo, "checks": checks, "rate": rate,
-            "parent": parent["records"] if parent else {}}
+    rate: RateLimit | None = None
+    if limits:
+        reset_at = max(parse_time(r["resetAt"]) for r in limits)
+        window = [r for r in limits if parse_time(r["resetAt"]) == reset_at]
+        rate = {"cost": sum(r["cost"] for r in window),
+                "remaining": min(r["remaining"] for r in window),
+                "resetAt": reset_at.isoformat()}
+    return {
+        "fingerprint": fingerprint(pages, parent["records"] if parent else {}, repo, checks),
+        "rate": rate,
+    }
 
 
-def fingerprint(responses: dict[str, Any]) -> dict[str, Any]:
+def fingerprint(
+    pages: list[dict[str, Any]], items: dict[str, dict[str, Any]],
+    repository: dict[str, Any] | None, checks: dict[str, ChecksFingerprint],
+) -> Fingerprint:
     """Reduce raw responses to the fields whose change should wake the controller."""
-    items: dict[str, Any] = dict(responses.get("parent", {}))
-    for data in responses["pages"]:
+    for data in pages:
         for node in data["node"]["items"]["nodes"]:
             content = node.get("content") or {}
             items[node["id"]] = {
@@ -446,9 +552,9 @@ def fingerprint(responses: dict[str, Any]) -> dict[str, Any]:
                 "sub_completed": (content.get("subIssuesSummary") or {}).get("completed"),
                 "sub_total": (content.get("subIssuesSummary") or {}).get("total"),
             }
-    prs: dict[str, Any] = {}
+    prs: dict[str, PullRequestFingerprint] = {}
     issues: dict[str, Any] = {}
-    records = (responses["repository"] or {}).get("repository") or {}
+    records = (repository or {}).get("repository") or {}
     for alias, record in records.items():
         if record is None:
             raise WatchError(f"{alias} not found")
@@ -457,7 +563,7 @@ def fingerprint(responses: dict[str, Any]) -> dict[str, Any]:
                 "state": record["state"],
                 "sha": record["headRefOid"],
                 "base": record["baseRefOid"],
-                **responses["checks"][alias],
+                **checks[alias],
                 "review": record["reviewDecision"],
                 "review_id": (record["reviews"]["nodes"] or [{}])[-1].get("id"),
                 "comment_id": (record["comments"]["nodes"] or [{}])[-1].get("id"),
@@ -474,11 +580,11 @@ def recomputing(field: str, before: Any, after: Any) -> bool:
     return field == "mergeable" and after == "UNKNOWN"
 
 
-def diff(baseline: dict[str, Any], current: dict[str, Any]) -> list[dict[str, Any]]:
+def diff(baseline: dict[str, Any], current: Fingerprint) -> list[Change]:
     """List changed records by kind, key and field name (never values)."""
-    changes = []
+    changes: list[Change] = []
     for kind in KINDS:
-        before, after = baseline.get(kind, {}), current.get(kind, {})
+        before, after = baseline.get(kind, {}), current[kind]
         for key in sorted(set(before) | set(after)):
             if key not in after:
                 fields = ["removed"]
@@ -504,15 +610,11 @@ def parse_time(value: str) -> datetime:
     return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
 
 
-def now() -> datetime:
-    return datetime.now(timezone.utc)
-
-
 def report(payload: dict[str, Any]) -> None:
     print(json.dumps(payload, sort_keys=True), flush=True)
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     common = argparse.ArgumentParser(add_help=False)
     scope = common.add_mutually_exclusive_group(required=True)
@@ -540,61 +642,90 @@ def parse_args() -> argparse.Namespace:
     wait_command.add_argument("--baseline", required=True, help="file written by snapshot")
     wait_command.add_argument("--deadline", required=True, help="ISO-8601 timestamp")
     wait_command.add_argument("--interval", type=float, default=120.0, help="seconds")
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
-def load_baseline(path: str) -> dict[str, Any]:
+def snapshot_scope(args: argparse.Namespace) -> dict[str, Any]:
+    return {
+        "projectId": args.project_id,
+        "parentId": args.parent_id,
+        "repository": args.repository.casefold(),
+        "statusField": args.status_field,
+    }
+
+
+def load_baseline(path: str, args: argparse.Namespace) -> dict[str, Any]:
     with open(path) as handle:
         baseline = json.load(handle)
     if not isinstance(baseline, dict) or not all(isinstance(baseline.get(k), dict) for k in KINDS):
         raise WatchError(f"{path} is not a snapshot fingerprint")
+    if baseline.get("scope") != snapshot_scope(args):
+        raise WatchError(
+            f"{path}: baseline scope is missing or differs from --project-id, --parent-id, "
+            "--repository or --status-field; take a fresh full snapshot with this scope"
+        )
     return baseline
 
 
-def wait(args: argparse.Namespace) -> int:
-    baseline = load_baseline(args.baseline)
+def wait(runtime: WatchRuntime, args: argparse.Namespace) -> int:
+    baseline = load_baseline(args.baseline, args)
     deadline = parse_time(args.deadline)
-    while now() < deadline:
-        responses = fetch(args, deadline)
+    while runtime.now() < deadline:
+        responses = fetch(runtime, args, deadline)
         if responses is None:
             break
-        current = fingerprint(responses)
+        current = responses["fingerprint"]
         changes = diff(baseline, current)
-        if now() >= deadline:
+        if runtime.now() >= deadline:
             break
         if changes:
             report({"status": "changed", "changes": changes})
             return 0
         pause = args.interval
         rate = responses["rate"]
+        assert rate is not None  # A full observation always reads the board or parent.
         if rate["remaining"] < rate["cost"]:
-            pause = max(pause, (parse_time(rate["resetAt"]) - now()).total_seconds())
-        time.sleep(max(0.0, min(pause, (deadline - now()).total_seconds())))
+            pause = max(pause, (parse_time(rate["resetAt"]) - runtime.now()).total_seconds())
+        runtime.sleep(max(0.0, min(pause, (deadline - runtime.now()).total_seconds())))
     report({"status": "deadline"})
     return 0
 
 
-def main() -> int:
-    args = parse_args()
+def main(argv: list[str] | None = None, *, runtime: WatchRuntime = WatchRuntime()) -> int:
+    args = parse_args(argv)
     try:
+        owner, _, name = args.repository.partition("/")
+        if not owner.strip() or not name.strip() or "/" in name:
+            raise WatchError("--repository must be owner/name")
         if args.command == "snapshot":
             refresh = set(args.refresh_pr)
             if refresh and not args.board_from:
                 raise WatchError("--refresh-pr requires --board-from")
             if refresh.difference(args.pr):
                 raise WatchError("--refresh-pr must be in the --pr watch set")
-            prior = load_baseline(args.board_from) if args.board_from else None
+            prior = load_baseline(args.board_from, args) if args.board_from else None
             if prior is not None:
                 old_prs = prior["pullRequest"]
                 selected = sorted({n for n in args.pr if n in refresh or str(n) not in old_prs})
-                fresh = fingerprint(fetch(args, replacement_prs=selected))["pullRequest"] if selected else {}
-                # Keep unrefreshed and removed PRs visible as drift on the next wait.
-                current = {**prior, "pullRequest": {**old_prs, **fresh}}
+                new_issues = sorted({n for n in args.issue if str(n) not in prior["issue"]})
+                responses = fetch(runtime, args, replacement_prs=selected, replacement_issues=new_issues)
+                assert responses is not None  # Without a deadline, fetch either returns or raises.
+                fresh = responses["fingerprint"]
+                # Keep unrefreshed and removed identities visible as drift on the next wait.
+                current = {
+                    **prior,
+                    "pullRequest": {**old_prs, **fresh["pullRequest"]},
+                    "issue": {**prior["issue"], **fresh["issue"]},
+                }
             else:
-                current = fingerprint(fetch(args))
+                responses = fetch(runtime, args)
+                assert responses is not None
+                current = {**responses["fingerprint"], "scope": snapshot_scope(args)}
             report(current)
             return 0
-        return wait(args)
+        if not math.isfinite(args.interval) or args.interval <= 0:
+            raise WatchError("--interval must be finite and positive")
+        return wait(runtime, args)
     except (WatchError, OSError, ValueError, KeyError, TypeError) as error:
         report({"status": "error", "message": str(error) or type(error).__name__})
         return 1

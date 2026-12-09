@@ -5,12 +5,13 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
-from unittest.mock import patch
-from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 
 SCRIPT = Path(__file__).with_name("release.py")
@@ -25,33 +26,133 @@ def load_release_module():
     return module
 
 
-class ReleaseHelperTest(unittest.TestCase):
+CHANGELOG = (
+    "# Changelog\n\n## Unreleased\n\n- Fixed consumer behavior\n\n"
+    "## 1.1.0 <small>2026-01-01</small> { id=\"1.1.0\" }\n\n- Earlier\n"
+)
+
+
+def git_environment(home):
+    return patch.dict(os.environ, {
+        "HOME": str(home),
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_CONFIG_NOSYSTEM": "1",
+    })
+
+
+def git(root, *args):
+    return subprocess.run(
+        ["git", *args], cwd=root, check=True, text=True, capture_output=True
+    ).stdout.strip()
+
+
+class ReleaseLogicTest(unittest.TestCase):
     def setUp(self):
         self.release = load_release_module()
-        self.temporary_directory = tempfile.TemporaryDirectory()
-        self.root = Path(self.temporary_directory.name) / "library"
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name) / "library"
         self.root.mkdir()
-        self.remote = Path(self.temporary_directory.name) / "remote.git"
-        subprocess.run(["git", "init", "--bare", self.remote], check=True, capture_output=True)
-        self.git("init", "-b", "main")
-        self.git("config", "user.email", "release-test@example.invalid")
-        self.git("config", "user.name", "Release Test")
-        self.write("gradle.properties", "VERSION_NAME=1.2.0-SNAPSHOT\n")
-        self.write(
-            "CHANGELOG.md",
-            "# Changelog\n\n## Unreleased\n\n- Fixed consumer behavior\n\n"
-            "## 1.1.0 <small>2026-01-01</small> { id=\"1.1.0\" }\n\n- Earlier\n",
-        )
-        self.write("library/api/api.txt", "// API\n")
-        self.write("library/gradle.properties", "POM_ARTIFACT_ID=library\n")
-        self.write("sample/api/api.txt", "// not published\n")
-        self.git("add", ".")
-        self.git("commit", "-m", "Initial snapshot")
-        self.git("remote", "add", "origin", str(self.remote))
-        self.git("push", "-u", "origin", "main")
 
-    def tearDown(self):
-        self.temporary_directory.cleanup()
+    def test_command_argv_rejects_an_explicit_null_or_empty_tag(self):
+        config = {"release_version": "1.2.0"}
+        for tag in (None, ""):
+            with self.subTest(tag=tag), self.assertRaisesRegex(ValueError, "tag must be"):
+                model = self.release.ReleaseConfig.parse({**config, "tag": tag})
+                self.release.command_argv(["artifact", "{tag}"], model)
+        model = self.release.ReleaseConfig.parse(config)
+        self.assertEqual(self.release.command_argv(["artifact", "{tag}"], model), ["artifact", "1.2.0"])
+
+    def test_updated_property_preserves_line_endings_and_literal_replacement(self):
+        path = self.root / "gradle.properties"
+        path.write_bytes(b"OTHER=x\rVERSION_NAME=old\rNEXT=y\r\n")
+        self.assertEqual(self.release.get_property("VERSION_NAME", path), "old")
+        self.assertEqual(
+            self.release.updated_property("VERSION_NAME", r"literal\1", path),
+            "OTHER=x\rVERSION_NAME=literal\\1\rNEXT=y\r\n",
+        )
+
+    def test_dotenv_is_literal_and_process_environment_wins(self):
+        env_file = self.root.parent / "release.env"
+        canary = "do-not-leak-credential"
+        env_file.write_text(
+            "export USERNAME=from-file\nTOKEN='" + canary + "'\nEVIL=$(touch pwned)\n",
+            encoding="utf-8",
+        )
+
+        with self.assertRaisesRegex(ValueError, "unsupported"):
+            self.release.load_release_env(env_file, {"USERNAME": "ambient"})
+        self.assertFalse((self.root / "pwned").exists())
+
+        env_file.write_text("export USERNAME=from-file\nTOKEN='" + canary + "'\n", encoding="utf-8")
+        values = self.release.load_release_env(env_file, {"USERNAME": "ambient"})
+        self.assertEqual(values, {"USERNAME": "ambient", "TOKEN": canary})
+
+    def test_dotenv_rejects_variable_expansion_and_concatenated_quotes(self):
+        for line in ("TOKEN=$OTHER", 'TOKEN="$OTHER"', 'TOKEN="abc" "def"', "TOKEN='abc' 'def'"):
+            with self.subTest(line=line), self.assertRaisesRegex(ValueError, "unsupported"):
+                self.release.parse_dotenv(line)
+
+    def test_dotenv_accepts_literal_dollars_in_single_quotes(self):
+        self.assertEqual(self.release.parse_dotenv("TOKEN='pa$word'"), {"TOKEN": "pa$word"})
+        for value in ("${OTHER}", "$(whoami)", "`whoami`"):
+            for quote in ("", "'", '"'):
+                with self.subTest(value=value, quote=quote), self.assertRaisesRegex(ValueError, "unsupported"):
+                    self.release.parse_dotenv(f"TOKEN={quote}{value}{quote}")
+
+    def test_updated_changelog_inserts_the_release_under_unreleased(self):
+        changelog = self.release.ChangelogConfig({
+            "unreleased_heading": "## Unreleased", "release_heading": "## {version} ({date})",
+        })
+        self.assertEqual(
+            self.release.updated_changelog(CHANGELOG, changelog, "1.2.0", "2026-09-06"),
+            CHANGELOG.replace("## Unreleased\n\n", "## Unreleased\n\n## 1.2.0 (2026-09-06)\n\n"),
+        )
+
+
+class ReleaseHelperTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        directory = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(directory.cleanup)
+        cls.template = Path(directory.name) / "template"
+        root = cls.template / "library"
+        root.mkdir(parents=True)
+        home = Path(directory.name) / "home"
+        home.mkdir()
+        with git_environment(home):
+            git(cls.template, "init", "--bare", "--initial-branch=main", "remote.git")
+            git(root, "init", "-b", "main")
+            git(root, "config", "user.email", "release-test@example.invalid")
+            git(root, "config", "user.name", "Release Test")
+            for relative, content in {
+                "gradle.properties": "VERSION_NAME=1.2.0-SNAPSHOT\n",
+                "CHANGELOG.md": CHANGELOG,
+                "library/api/api.txt": "// API\n",
+                "library/gradle.properties": "POM_ARTIFACT_ID=library\n",
+                "sample/api/api.txt": "// not published\n",
+            }.items():
+                path = root / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(content, encoding="utf-8")
+            git(root, "add", ".")
+            git(root, "commit", "-m", "Initial snapshot")
+            git(root, "remote", "add", "origin", "../remote.git")
+            git(root, "push", "-u", "origin", "main")
+
+    def setUp(self):
+        self.release = load_release_module()
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        home = root / "home"
+        home.mkdir()
+        environment = git_environment(home)
+        environment.start()
+        self.addCleanup(environment.stop)
+        shutil.copytree(self.template, root, dirs_exist_ok=True)
+        self.root = root / "library"
+        self.remote = root / "remote.git"
 
     def test_prepare_creates_release_commit_changelog_and_published_api_snapshot(self):
         result = self.release.prepare(self.root, self.config())
@@ -139,6 +240,24 @@ class ReleaseHelperTest(unittest.TestCase):
 
         self.assertFalse((self.root / "CHANGELOG.md").exists())
 
+    def test_prepare_rejects_a_missing_configured_changelog(self):
+        config = self.config()
+        config["changelog"]["path"] = "missing.md"
+        before = self.snapshot()
+        with self.assertRaisesRegex(ValueError, "required path does not exist: missing.md"):
+            self.release.prepare(self.root, config)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_prepare_accepts_non_ascii_and_newline_paths(self):
+        path = " notes\nprès.md"
+        self.git("mv", "CHANGELOG.md", path)
+        self.git("commit", "-m", "Move changelog")
+        config = self.config()
+        config["changelog"]["path"] = path
+        result = self.release.prepare(self.root, config)
+        self.assertIn(result.release_version, self.read(path))
+        self.assertEqual(self.git("status", "--porcelain"), "")
+
     def test_prepare_rejects_invalid_or_incomplete_inputs_without_writing(self):
         before = self.snapshot()
         for config in (
@@ -194,22 +313,6 @@ class ReleaseHelperTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "already exists"):
             self.release.prepare(self.root, self.config())
 
-    def test_dotenv_is_literal_and_process_environment_wins(self):
-        env_file = self.root.parent / "release.env"
-        canary = "do-not-leak-credential"
-        env_file.write_text(
-            "export USERNAME=from-file\nTOKEN='" + canary + "'\nEVIL=$(touch pwned)\n",
-            encoding="utf-8",
-        )
-
-        with self.assertRaisesRegex(ValueError, "unsupported"):
-            self.release.load_release_env(env_file, {"USERNAME": "ambient"})
-        self.assertFalse((self.root / "pwned").exists())
-
-        env_file.write_text("export USERNAME=from-file\nTOKEN='" + canary + "'\n", encoding="utf-8")
-        values = self.release.load_release_env(env_file, {"USERNAME": "ambient"})
-        self.assertEqual(values, {"USERNAME": "ambient", "TOKEN": canary})
-
     def test_publish_requires_absent_then_published_artifact_and_redacts_credentials(self):
         canary = "do-not-leak-credential"
         env_file = self.root.parent / "release.env"
@@ -224,6 +327,7 @@ class ReleaseHelperTest(unittest.TestCase):
             if argv == ["artifact", "1.2.0"]:
                 return '{"state":"absent"}' if len(events) == 1 else '{"state":"published"}'
             if argv == ["publish"]:
+                assert env is not None
                 self.assertEqual(env["TOKEN"], canary)
                 return "published " + canary
             raise AssertionError(argv)
@@ -237,7 +341,8 @@ class ReleaseHelperTest(unittest.TestCase):
 
         self.assertTrue(result.completed)
         self.assertEqual(events, [(("artifact", "1.2.0"), None), (("publish",), canary), (("artifact", "1.2.0"), None)])
-        self.assertNotIn(canary, result.output)
+        self.assertNotIn(canary, repr(result))
+        self.assertNotIn("output", vars(result))
 
     def test_publish_stops_when_artifact_state_is_published_or_unknown(self):
         self.release.prepare(self.root, self.config())
@@ -409,6 +514,7 @@ class ReleaseHelperTest(unittest.TestCase):
 
     def test_tag_push_failure_after_upload_does_not_republish(self):
         config = self.config()
+        initial = self.git("rev-parse", "HEAD")
         self.release.prepare(self.root, config)
         hook = self.remote / "hooks/update"
         hook.write_text('#!/bin/sh\ncase "$1" in refs/tags/*) exit 1;; esac\nexit 0\n')
@@ -421,6 +527,8 @@ class ReleaseHelperTest(unittest.TestCase):
             return '{"state":"published"}' if published else '{"state":"absent"}'
         with self.assertRaises(self.release.RecoveryRequired):
             self.release.publish(self.root, config, command_runner=command, process_env={})
+        self.assertEqual(self.git("ls-remote", "origin", "refs/heads/main").split()[0], initial)
+        self.assertEqual(self.git("ls-remote", "origin", "refs/tags/1.2.0"), "")
         with self.assertRaises(self.release.RecoveryRequired):
             self.release.publish(self.root, config, command_runner=command, process_env={})
         self.assertEqual([True], published)
@@ -434,6 +542,146 @@ class ReleaseHelperTest(unittest.TestCase):
             self.release.prepare(self.root, self.config(checks=[["check"]]), command_runner=command)
         self.assertEqual(before, self.snapshot())
         self.assertFalse((self.root / "library/api/1.2.0.txt").exists())
+
+    def test_mid_write_failure_preserves_original_files_and_removes_temps(self):
+        before = self.snapshot()
+        open_temp = tempfile.NamedTemporaryFile
+
+        def open_broken_temp(*args, **kwargs):
+            handle = open_temp(*args, **kwargs)
+            def write(data):
+                handle.write(data[:1])
+                raise OSError("write failed")
+            handle.write = write
+            return handle
+
+        with patch.object(self.release.tempfile, "NamedTemporaryFile", side_effect=open_broken_temp) as open_file:
+            with self.assertRaisesRegex(RuntimeError, "preparation"):
+                self.release.prepare(self.root, self.config())
+        open_file.assert_called_once()
+        self.assertEqual(self.snapshot(), before)
+        self.assertFalse((self.root / "library/api/1.2.0.txt").exists())
+
+    def test_prepare_git_add_and_commit_failures_restore_owned_changes(self):
+        before = self.snapshot()
+        run_git = self.release.run_git
+        for operation in ("add", "commit"):
+            with self.subTest(operation=operation):
+                def fail_git(root, args, **kwargs):
+                    if args[0] == operation:
+                        if operation == "add":
+                            run_git(root, args, **kwargs)
+                        raise ValueError("git failed")
+                    return run_git(root, args, **kwargs)
+
+                with patch.object(self.release, "run_git", side_effect=fail_git):
+                    with self.assertRaisesRegex(ValueError, "preparation"):
+                        self.release.prepare(self.root, self.config())
+                self.assertEqual(self.snapshot(), before)
+                self.assertFalse((self.root / "library/api/1.2.0.txt").exists())
+
+    def test_prepare_tag_failure_reports_recovery_and_preserves_the_commit(self):
+        run_git = self.release.run_git
+
+        def fail_tag(root, args, **kwargs):
+            if args[0] == "tag":
+                raise ValueError("git failed")
+            return run_git(root, args, **kwargs)
+
+        with patch.object(self.release, "run_git", side_effect=fail_tag):
+            with self.assertRaisesRegex(self.release.RecoveryRequired, "prepared release commit"):
+                self.release.prepare(self.root, self.config())
+        self.assertEqual(self.git("log", "-1", "--format=%s"), "Prepare for release 1.2.0")
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        self.assertEqual(self.git("tag"), "")
+
+    def test_cli_preflight_prepare_publish_and_recover(self):
+        marker_path = self.root.parent / "published"
+        config = self.config(checks=[[
+            sys.executable, "-c", "import sys; assert sys.argv[1] == '1.2.0'", "{tag}",
+        ]])
+        config["publication"]["command"] = [
+            sys.executable, "-c",
+            "from pathlib import Path; import sys; Path(sys.argv[1]).touch(); print('synthetic-sensitive-output')",
+            str(marker_path),
+        ]
+        config["publication"]["artifact_check"] = [
+            sys.executable, "-c", "from pathlib import Path; import json, sys; "
+            "print(json.dumps(dict(state='published' if Path(sys.argv[1]).exists() else 'absent')))",
+            str(marker_path),
+        ]
+        path = self.root.parent / "release.json"
+        path.write_text(json.dumps(config))
+        cli = [sys.executable, str(SCRIPT), "--root", str(self.root), "--config", str(path)]
+        before = self.snapshot()
+        (self.root / "untracked.txt").touch()
+        failed = subprocess.run([*cli, "preflight"], capture_output=True, text=True)
+        self.assertEqual(failed.returncode, 1)
+        self.assertIn("must be clean", failed.stderr)
+        (self.root / "untracked.txt").unlink()
+
+        preflight = subprocess.run([*cli, "preflight"], capture_output=True, text=True)
+        self.assertEqual(preflight.returncode, 0, preflight.stderr)
+        self.assertEqual((preflight.stdout, preflight.stderr), ("", ""))
+        self.assertEqual(self.snapshot(), before)
+        self.assertFalse(marker_path.exists())
+        for phase, field, value in (("prepare", "tag", "1.2.0"), ("publish", "completed", True),
+                                    ("recover", "artifact", "published")):
+            with self.subTest(phase=phase):
+                result = subprocess.run([*cli, phase], capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stderr, "")
+                output = json.loads(result.stdout)
+                self.assertEqual(output[field], value)
+                if phase == "publish":
+                    self.assertEqual(output, {
+                        "completed": True, "output": "publication and verification completed",
+                    })
+
+    def test_publish_next_version_write_failure_requires_recovery(self):
+        config = self.config()
+        prepared = self.release.prepare(self.root, config)
+        published = []
+
+        def command(argv, *, cwd, env=None):
+            if argv[0] == "publish":
+                published.append(True)
+                return ""
+            return '{"state":"published"}' if published else '{"state":"absent"}'
+
+        with patch.object(self.release.os, "fsync", side_effect=OSError("write failed")):
+            with self.assertRaisesRegex(self.release.RecoveryRequired, "next development version"):
+                self.release.publish(self.root, config, command_runner=command, process_env={})
+        self.assertEqual(self.read("gradle.properties"), "VERSION_NAME=1.2.0\n")
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        self.assertEqual(self.git("ls-remote", "origin", "refs/heads/main").split()[0], prepared.release_sha)
+        self.assertEqual(self.git("ls-remote", "origin", "refs/tags/1.2.0").split()[0], prepared.release_sha)
+        with self.assertRaises(self.release.RecoveryRequired):
+            self.release.publish(self.root, config, command_runner=command, process_env={})
+        self.assertEqual(published, [True])
+
+    def test_publish_next_version_push_failure_preserves_local_commit_for_recovery(self):
+        config = self.config()
+        prepared = self.release.prepare(self.root, config)
+        artifact_states = iter(('{"state":"absent"}', '{"state":"published"}'))
+
+        def command(argv, *, cwd, env=None):
+            return next(artifact_states) if argv[0] == "artifact" else ""
+
+        git_at_destination = self.release.git_at_destination
+
+        def fail_next_push(root, destination, operation, *args, **kwargs):
+            if operation == "push" and not kwargs.get("atomic"):
+                raise ValueError("next push failed")
+            return git_at_destination(root, destination, operation, *args, **kwargs)
+
+        with patch.object(self.release, "git_at_destination", side_effect=fail_next_push):
+            with self.assertRaisesRegex(self.release.RecoveryRequired, "next development version"):
+                self.release.publish(self.root, config, command_runner=command, process_env={})
+        self.assertEqual(self.git("log", "-1", "--format=%s"), "Prepare next development version")
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        self.assertEqual(self.git("ls-remote", "origin", "refs/heads/main").split()[0], prepared.release_sha)
+        self.assertEqual(self.git("ls-remote", "origin", "refs/tags/1.2.0").split()[0], prepared.release_sha)
 
     def test_divergent_remote_branch_blocks_before_preparation_writes(self):
         base = self.git("rev-parse", "HEAD")
@@ -579,6 +827,7 @@ class ReleaseHelperTest(unittest.TestCase):
         self.release.prepare(self.root, config)
         calls = []
         def command(argv, *, cwd, env=None):
+            assert env is not None
             self.assertNotIn("CI_ONLY_TOKEN", env)
             calls.append(argv[0])
             if argv[0] == "ci":
@@ -629,10 +878,7 @@ class ReleaseHelperTest(unittest.TestCase):
         return config
 
     def git(self, *args):
-        result = subprocess.run(
-            ["git", *args], cwd=self.root, check=True, text=True, capture_output=True
-        )
-        return result.stdout.strip()
+        return git(self.root, *args)
 
     def write(self, relative, content):
         path = self.root / relative
