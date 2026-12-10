@@ -47,7 +47,7 @@ only when its independent behavior changes the same work.
 | Unreleased changelog maintenance or specified-release notes | [`changelog`](../changelog/DOC.md) |
 | Kotlin library release preparation, publication, or readiness | [`release-kotlin-library`](../release-kotlin-library/DOC.md) |
 | Behavior-preserving cleanup or a simplification review of changed code | [`simplify-changes`](../simplify-changes/DOC.md) |
-| Explicit delivery of a named tracker issue and its descendants | [`deliver-issue`](../deliver-issue/DOC.md) |
+| Explicit delivery of a named issue or tree in the T3 repository lead thread | Explicitly invoke [`orchestrate`](../orchestrate/DOC.md) |
 | Explicit setup, review, next-ticket execution or drain of a project board | [`run-project`](../run-project/DOC.md) |
 
 ## Combination boundaries
