@@ -2032,7 +2032,11 @@ class GradleRunWorkflowTest(GradleRunTestCase):
 
     def test_warning_excerpt_does_not_crowd_out_permission_failure(self) -> None:
         log = self.root.parent / "output.log"
-        for failure in ("mkdir: Operation not permitted", "java.nio.file.AccessDeniedException: cache"):
+        for failure in (
+            "mkdir: Operation not permitted",
+            "java.nio.file.AccessDeniedException: cache",
+            "/home/u/.gradle/caches/8.5/fileHashes/fileHashes.lock (Permission denied)",
+        ):
             with self.subTest(failure=failure):
                 log.write_text("\n".join([f"warning {i}" for i in range(12)] + [failure]))
                 diagnostics = GRADLE_RUN.extract_diagnostics(log)
@@ -2040,12 +2044,75 @@ class GradleRunWorkflowTest(GradleRunTestCase):
                 self.assertIn("warning 0", diagnostics.excerpt)
                 self.assertEqual(next(iter(diagnostics.failure_fingerprints.values()))["excerpt"], failure)
 
+    def test_source_failure_ignores_permission_denied_near_misses(self) -> None:
+        for line in (
+            "PermissionDeniedHandlerTest > grantsAccess PASSED",
+            "checkPermission granted",
+            "NoPermission denied",
+            "Permission deniedness",
+        ):
+            with self.subTest(line=line):
+                self.assertFalse(GRADLE_RUN.SOURCE_FAILURE.search(line))
+
     def test_redaction_and_shortening_handle_standalone_credentials_and_surrogates(self) -> None:
         for line in ("url https://:canary@host", "header Bearer canary"):
             self.assertNotIn("canary", GRADLE_RUN.redact(line))
         shortened = GRADLE_RUN.shortened("bad\udcfffile", 64)
         self.assertIn("file", shortened)
         shortened.encode("utf-8")
+
+    def test_redaction_masks_quoted_spaced_key(self) -> None:
+        self.assertEqual(GRADLE_RUN.redact('"api key": "hunter2secret"'), '"api key": [REDACTED]')
+
+    def test_redaction_masks_unquoted_spaced_key(self) -> None:
+        self.assertEqual(GRADLE_RUN.redact("api key: hunter2secret"), "api key: [REDACTED]")
+
+    def test_redaction_masks_unquoted_spaced_key_with_dotted_suffix(self) -> None:
+        self.assertEqual(GRADLE_RUN.redact("api key.foo: x"), "api key.foo: [REDACTED]")
+        self.assertEqual(GRADLE_RUN.redact("api key-foo=x"), "api key-foo=[REDACTED]")
+
+    def test_redaction_leaves_spaced_key_prose_without_separator(self) -> None:
+        for line in ("the api key.foo is here", "api key.foo", "api key-foo"):
+            self.assertEqual(GRADLE_RUN.redact(line), line)
+
+    def test_redaction_masks_escaped_key_quotes(self) -> None:
+        self.assertEqual(GRADLE_RUN.redact(r'{\"token\": \"hunter2secret\"}'), r'{\"token\": [REDACTED]')
+
+    def test_redaction_preserves_cross_line_masks_after_unquoted_spaced_key(self) -> None:
+        self.assertEqual(GRADLE_RUN.redact("api key:secret\r=CANARY"), "api key:[REDACTED]\r=[REDACTED]")
+
+    def test_redaction_preserves_cross_line_masks_after_escaped_key(self) -> None:
+        self.assertEqual(
+            GRADLE_RUN.redact(r'\"token\": x secret' + "\n=CANARY"),
+            r'\"token\": [REDACTED]' + "\n=[REDACTED]",
+        )
+
+    def test_redaction_preserves_cross_line_masks_after_quoted_spaced_key(self) -> None:
+        self.assertNotIn("CANARY", GRADLE_RUN.redact('pw "api key": x secret\n=CANARY'))
+
+    def test_redaction_preserves_legacy_url_password_mask_with_escaped_key(self) -> None:
+        self.assertEqual(
+            GRADLE_RUN.redact(r'https://u:CANARY?\"token\":x@host'),
+            'https://u:[REDACTED]@host',
+        )
+
+    def test_redaction_preserves_non_assignments(self) -> None:
+        for line in (
+            "https://host.example.com:8443/path?x=1#frag",
+            "Task ':app:generateTokenSecret': up-to-date",
+            "token value: x",
+            '" token": x',
+        ):
+            with self.subTest(line=line):
+                self.assertEqual(GRADLE_RUN.redact(line), line)
+
+    def test_redaction_scans_long_dotted_keys_quickly(self) -> None:
+        line = "a.token" * 400
+        started = time.perf_counter()
+        redacted = GRADLE_RUN.redact(line)
+        elapsed = time.perf_counter() - started
+        self.assertEqual(redacted, line)
+        self.assertLess(elapsed, 0.5)
 
     def test_bounded_workflow_summaries_retain_their_schema(self) -> None:
         for state in ("running", "abandoned"):

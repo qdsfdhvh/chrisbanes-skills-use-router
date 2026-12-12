@@ -23,6 +23,7 @@ import time
 from collections import deque
 from ctypes import wintypes
 from dataclasses import dataclass
+from heapq import merge
 from pathlib import Path
 from typing import Any, Literal, Mapping, TypedDict, Union, cast
 
@@ -49,7 +50,7 @@ ANSI_ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))
 FAILED_TASK = re.compile(r"^> Task (:[^\s]+) FAILED$", re.MULTILINE)
 WARNING = re.compile(r"(?:\bwarning\b|\bdeprecat(?:ed|ion)\b|^w:)", re.IGNORECASE)
 SOURCE_FAILURE = re.compile(
-    r"(?:^e:|\berror:|^\S+\s+>\s+.+\s+FAILED$|\bOperation not permitted\b|\bAccessDeniedException\b)",
+    r"(?:^e:|\berror:|^\S+\s+>\s+.+\s+FAILED$|\bOperation not permitted\b|\bPermission denied\b|\bAccessDeniedException\b)",
     re.IGNORECASE,
 )
 FAILURE = re.compile(r"^FAILURE:|^\* What went wrong:", re.IGNORECASE)
@@ -57,12 +58,26 @@ AUTHORIZATION_VALUE = re.compile(
     r"(\bauthorization\s*:\s*)(?:bearer\s+)?[^\r\n]+", re.IGNORECASE
 )
 BEARER_VALUE = re.compile(r"(\bbearer[ \t]+)[A-Za-z0-9._~+/-]+=*", re.IGNORECASE)
+SECRET_KEY_VOCABULARY = r"(?:password|passwd|token|secret|credential|api[{separator}]?key)"
+PLAIN_SECRET_KEY = SECRET_KEY_VOCABULARY.format(separator="-_.")
+SPACED_SECRET_KEY = SECRET_KEY_VOCABULARY.format(separator="-_. ")
+SECRET_VALUE = r"(?P<value>(?:[^\r\n]*[:=][^\S\r\n]*[\r\n]\s*)*[^\r\n]+)"
+# Check the vocabulary separately so overlapping key runs cannot cause backtracking on untrusted logs.
 SECRET_ASSIGNMENT = re.compile(
-    r"(\b[\w.-]*(?:password|passwd|token|secret|credential|api[-_.]?key)"
-    r"[\w.-]*\s*[:=]\s*)([^\r\n]+)",
+    rf"""((?:(?P<quote>["'])(?=[\w.-]*?{PLAIN_SECRET_KEY})[\w.-]+(?P=quote)"""
+    rf"|(?<![\w.-])(?=[\w.-]*?{PLAIN_SECRET_KEY})[\w.-]+)\s*[:=]\s*){SECRET_VALUE}",
     re.IGNORECASE,
 )
-URL_PASSWORD = re.compile(r"(://[^:/@\s]*:)([^@\s]+)(@)")
+SPACED_SECRET_ASSIGNMENT = re.compile(
+    rf"""((?:(?P<quote>\\["'])(?=[\w .-]*?{SPACED_SECRET_KEY})[\w.-]+(?:[ ][\w.-]+)*(?P=quote)"""
+    rf"""|(?P<plain_quote>["'])(?=[\w .-]*?{SPACED_SECRET_KEY})[\w.-]+(?:[ ][\w.-]+)+(?P=plain_quote)"""
+    rf"|(?<![\w.-])(?=[\w.-]*?{SPACED_SECRET_KEY})[\w.-]+[ ]key(?:[.-][\w.-]*)?)\s*[:=]\s*){SECRET_VALUE}",
+    re.IGNORECASE,
+)
+STRICT_URL_PASSWORD = re.compile(r"(://[^:/@?#\s]*:)([^@/?#\s]+)(@)")
+URL_USER = re.compile(r"://[^:/@\s]*:")
+URL_PASSWORD_STOP = re.compile(r"[@\s]")
+LINE_END = re.compile(r"[\r\n]")
 
 
 def default_root() -> Path:
@@ -73,11 +88,69 @@ def normalize(text: str) -> str:
     return " ".join(ANSI_ESCAPE.sub("", text).split())
 
 
+def redact_strict_url_passwords(text: str) -> str:
+    parts = []
+    end = 0
+    overlaps = merge(
+        AUTHORIZATION_VALUE.finditer(text), SECRET_ASSIGNMENT.finditer(text),
+        key=lambda match: match.start(),
+    )
+    overlap = None
+    for match in STRICT_URL_PASSWORD.finditer(text):
+        if match.start() < end:
+            continue
+        parts.extend((text[end:match.start(2)], "[REDACTED]"))
+        end = match.start(3)
+        password_and_at = match[2] + match[3]
+        assignment = AUTHORIZATION_VALUE.search(password_and_at) or SECRET_ASSIGNMENT.search(password_and_at)
+        if assignment is not None:
+            line_break = LINE_END.search(text, end)
+            line_end = line_break.start() if line_break else len(text)
+            end = line_end
+            if overlap is None:
+                overlap = next(overlaps, None)
+            # Keep a forward-only scan because an assignment may continue on the next line.
+            while overlap is not None and overlap.start() < end:
+                end = max(end, overlap.end())
+                overlap = next(overlaps, None)
+            if end > line_end:
+                parts.extend(("".join(LINE_END.findall(text[line_end:end])), "[REDACTED]"))
+    parts.append(text[end:])
+    return "".join(parts)
+
+
+def redact_url_passwords(text: str) -> str:
+    # Keep this forward-only to stay linear: never rescan to the next "@" or whitespace from each "://".
+    parts: list[str] = []
+    end = pos = 0
+    stop = -1
+    while (match := URL_USER.search(text, pos)) is not None:
+        start = match.end()
+        if stop < start:  # the next "@" or whitespace only moves forward, so cache it
+            found = URL_PASSWORD_STOP.search(text, start)
+            stop = found.start() if found else len(text)
+        if start < stop < len(text) and text[stop] == "@":
+            parts.extend((text[end:start], "[REDACTED]"))
+            end = stop
+            pos = stop + 1
+        else:
+            pos = match.start() + 1
+    parts.append(text[end:])
+    return "".join(parts)
+
+
 def redact(text: str) -> str:
+    def redact_assignment(match: re.Match[str]) -> str:
+        return match[1] + "".join(LINE_END.findall(match["value"])) + "[REDACTED]"
+
+    # Mask standard userinfo before assignment matching and handle legacy URL forms afterward.
+    text = redact_strict_url_passwords(text)
     text = AUTHORIZATION_VALUE.sub(r"\1[REDACTED]", text)
     text = BEARER_VALUE.sub(r"\1[REDACTED]", text)
-    text = SECRET_ASSIGNMENT.sub(r"\1[REDACTED]", text)
-    return URL_PASSWORD.sub(r"\1[REDACTED]\3", text)
+    text = SECRET_ASSIGNMENT.sub(redact_assignment, text)
+    text = redact_url_passwords(text)
+    # The second assignment pass runs after all baseline masking and only adds masks.
+    return SPACED_SECRET_ASSIGNMENT.sub(redact_assignment, text)
 
 
 def fingerprint(text: str) -> str:

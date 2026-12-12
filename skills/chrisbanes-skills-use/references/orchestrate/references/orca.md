@@ -24,7 +24,10 @@ permission prompt also needs the user; refuse one only with
    and record its ID in the ledger. A replacement lead takes the recorded
    Run over with `run-use --id <runId>` and moves each active worker's and
    reviewer's worktree under its own with
-   `orca worktree set --worktree <id> --parent-worktree active`. Read
+   `orca worktree set --worktree <id> --parent-worktree active`. Apply
+   [ledger-gates step 5](workflow/ledger-gates.md) to persisted ledger fields
+   first and make per-row reads (`worker-show`, `worker-read`) only for rows
+   that stay in view; shared inventory listings still run. Read
    `worker-list --run <runId> --include-remote`, `task-list`, and
    `worker-show` and `worker-read` with `--dispatch <id>`. Read
    `inbox --terminal run:<runId> --limit 50` for mail already handled, and
@@ -64,8 +67,16 @@ permission prompt also needs the user; refuse one only with
    against the row and read details with `worker-read`. Read investigation
    answers and evidence from the `worker_done` handback. For an investigation
    HEAD mismatch, send the blocker handback with `orca orchestration ask` and
-   keep the Task held. Continue or nudge the worker with
-   `orca orchestration send --to dispatch:<dispatch ID>`,
+   keep the Task held.
+   For every send in this binding, apply
+   [message delivery](workflow/message-delivery.md) and queue even in steer
+   cases because `--delivery immediate` refuses busy workers. Reserve
+   `--interrupt` for `<id> stop` and safety holds (`orca orchestration ask`
+   and `reply` have no delivery flag and are outside this rule).
+   For a stop sent with `--interrupt`, check the receipt and run
+   `worker-stop --dispatch <id>` if the message arrived as normal mail.
+   Continue or nudge the worker with
+   `orca orchestration send --delivery queue --to dispatch:<dispatch ID>`,
    putting the task ID and any occurrence key in the subject. A live worker
    receives it as mail. A finished worker gets a follow-up Task in its
    terminal; record the new task and dispatch IDs. `unverifiable` liveness
@@ -93,8 +104,8 @@ permission prompt also needs the user; refuse one only with
    `orca automations create --name <stable name> --trigger weekdays --time <HH:MM>`,
    plus `--timezone <IANA zone> --provider <agent>` and
    `--workspace id:<lead worktree ID> --fresh-session`. Use the configured
-   or user-approved times and timezone. Its `--prompt` only
-   runs `orca orchestration send --to run:<runId> --subject "wake <stable name>"`.
+   or user-approved times and timezone. Its `--prompt` only runs
+   `orca orchestration send --delivery queue --to run:<runId> --subject "wake <stable name>"`.
    Verify `enabled`, `timezone` and `nextRunAt` with `orca automations show`,
    because a disabled automation still reports `nextRunAt`. Record both IDs.
    Then `orca automations run <id>` once and confirm the wake mail in

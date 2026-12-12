@@ -1,13 +1,18 @@
 # Prepare a named issue outcome
 
 Deliver the exact outcome the bot admitted. The tracker owns issue facts
-and the runtime owns user authority. A linked issue is evidence until admitted.
+and label events. The runtime owns user messages. A linked issue is evidence
+until admitted.
 
-1. Read the [task contract](task-contract.md). Verify the original user
-   message through the T3 binding and match the live ledger and assigned
-   worktree. Refresh the supplied tracker and host identities, root and
-   outcome scope, complete dependencies, existing owner, holds, selected
-   target and exact baseline through the [provider bindings](../../orchestrate/references/provider-bindings.md).
+1. Read the [task contract](task-contract.md) and match the live ledger and
+   assigned worktree. For chat and named-issue intake, verify the original
+   user message through the runtime binding. For board intake, independently
+   recheck the exact issue and `LabeledEvent` under the
+   [board authority check](task-contract.md#verify-board-authority). Hold
+   on unknown authority and apply the stop procedure on verified removal.
+   Refresh the supplied tracker and host identities, root and outcome scope,
+   complete dependencies, existing owner, holds, selected target and exact
+   baseline through the [provider bindings](../../orchestrate/references/provider-bindings.md).
    A missing or foreign owner, unknown hold, incomplete graph or changed scope
    holds affected action. Return competing legacy claims to their controller.
    Keep the existing claim and artifacts available for reconciliation.
@@ -17,14 +22,14 @@ and the runtime owns user authority. A linked issue is evidence until admitted.
    code, return that missing outcome to the bot for admission.
 3. Reuse a verified approved plan and its effective amendment chain. Verify
    author, digest, approval, applicable review task and current base. Reconcile
-   an unverifiable chain before requesting another plan. Ask Chris in the own
-   task-lead thread when acceptance, design or scope is material and unresolved.
+   an unverifiable chain before requesting another plan. Apply the
+   [decision rule](decisions.md) to unresolved acceptance, design or scope.
 4. For a bug with clear expected behavior, no current plan and a speculative
    fix, apply [bug diagnosis](bug-diagnosis.md) before choosing the delivery
    route. Apply the [fast-path conditions](fast-path.md#qualify) to a bounded
    change with settled acceptance. Otherwise use
    [tracker-mode planning](../../to-plan/DOC.md) with the verified named-issue
-   handoff, target branch and SHA in the read-only T3 planning worktree.
+   handoff, target branch and SHA in the read-only planning worktree.
    Keep the untracked draft local until separately authorized to publish.
    Require the applicable user decision and plan approval, and preserve all
    marker and effective-contract checks.
@@ -59,15 +64,17 @@ next evidence. Continue other admitted work only through its own task lead.
    state before any retry. Keep verified merge evidence if the issue is
    still open. Return unintended closures through authorized recovery,
    preserving concurrent human changes. Never merge again to repair closure.
-4. Send the [issue outcome hand-back](task-contract.md) with exact issue,
-   checked baseline, acceptance evidence, independent closure readback and
-   pending operation. Record its source and receipt in task state. When
-   closure is pending, retain the thread and evidence needed to finish it.
-   Apply checkout retirement only to eligible resources. On a verified
-   no-change path, require a clean run-owned checkout at the accepted
-   baseline with no unpublished work. Preserve its branch and skip PR
-   unwatch when there is no PR. A closure-only lead has no worker or
-   reviewer checkouts.
+4. Record the exact issue, checked baseline, acceptance evidence,
+   independent closure readback, pending operation and any follow-up or eval
+   proposals in task state. Apply checkout retirement only to eligible
+   resources. On a verified no-change path, require a clean run-owned
+   checkout at the accepted baseline with no unpublished work. Preserve its
+   branch and skip PR unwatch when there is no PR. A closure-only lead has
+   no worker or reviewer checkouts. Then send the single
+   [`retired` hand-back](task-contract.md) once closure is verified and
+   retirement is complete, or `cleanup pending: closure <reason>` when closure
+   is pending, retaining the thread and evidence needed to finish it. Record
+   the receipt in task state.
 
 ### Finish gate
 

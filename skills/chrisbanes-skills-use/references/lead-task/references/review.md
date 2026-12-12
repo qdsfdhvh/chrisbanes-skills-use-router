@@ -33,6 +33,8 @@ and the repository bot on the worker path.
    the owner's explicit grant for configured check skills to start their own
    subagents. Require those subagents to stay read-only, make no remote
    writes and start no further subagents. Forbid all other delegation.
+   A fast-path or test-only diff gets one reviewer with at most two
+   check skills.
 
 ## Run the review
 
@@ -68,7 +70,7 @@ and the repository bot on the worker path.
 
    Name what you looked for and disclose any fallback you used.
 4. Check for correctness bugs yourself using
-   [behavioral review](../../implement-with-subagents/references/behavioral-review.md),
+   [behavioral review](behavioral-review.md),
    regardless of the configured checks. Repeat step 1's verification after
    the checks and compare with the initial state. If anything changed or
    cannot be verified, report a blocker and hold review. Otherwise include
@@ -76,8 +78,10 @@ and the repository bot on the worker path.
 
 ## Record the verdict and recheck repairs
 
-1. Record the reviewer's returned handles. Verify the sender and task,
-   then read the actual verdict and findings from the reviewer's own record.
+1. Record the reviewer's returned handles. On the task-lead path, send them
+   to the bot per the [task contract](task-contract.md). Verify the sender
+   and task, then read the actual verdict and findings from the reviewer's
+   own record.
    A reviewer handle includes the task ID and thread ID, or the runtime's
    equivalent.
    Hold push and merge if the required model, evidence or reviewer record
@@ -87,6 +91,56 @@ and the repository bot on the worker path.
    Use the runtime binding to give the reviewer read-only access at the
    repaired SHA. Brief the reviewer with the earlier findings,
    [original inputs](#plan-the-review) and incremental diff.
+   On the task-lead path, a comment-only or doc-only repair may
+   [carry `ship`](#carry-ship) instead.
+
+## Carry `ship`
+
+A repair needs no new review round when a deterministic check shows it changes
+only comments or docs. On any doubt, run a normal review round.
+
+1. Require `<ship head>` to be an ancestor of `<head>` with the same recorded
+   base.
+2. Run `git diff --no-renames --no-textconv --no-ext-diff --raw <ship head>..<head>`.
+   Every entry must be status `M` with mode `100644` or `100755` on both sides.
+   Reject any add, delete, rename, copy, mode or type change, symlink or
+   submodule. Run `git diff --numstat --no-textconv <ship head>..<head>` and
+   reject any `-` count (binary).
+3. Reject any changed path matching `skills/**`, `.agents/**`, `AGENTS.md`,
+   `CLAUDE.md`, `docs/agents/**`, an agent definition, a plugin manifest or any
+   config.
+4. Accept as docs only `README.md`, `CHANGELOG.md`, `CONTRIBUTING.md` and
+   `docs/**/*.md` outside `docs/agents/**`. Reject every other `.md` file,
+   including eval prompts and fixtures and agent instruction files such as
+   `.github/prompts/**`, `.cursor/rules/**` and `GEMINI.md`.
+5. In any other file, run
+   `git diff --unified=0 --no-textconv --no-ext-diff <ship head>..<head>` and
+   accept only when every added and removed line is a whole-line comment that is
+   not a directive (such as `//go:build`, `# noqa`, `@Suppress`, a shebang, an
+   encoding cookie, a pragma, or a lint or type directive) and not a comment a
+   tool reads (such as doctest or `// Output:` example lines), judged in the
+   full file's context. Reject a line inside a string, heredoc or block comment,
+   and any delimiter line itself.
+
+The task lead records both SHAs, the changed paths and the command in task
+state. The earlier `ship` then carries to exactly that head, and the pushed
+head must equal it. Before readiness the bot reads the original `ship` for the
+earlier head in the reviewer's own thread, recomputes the diff at the host,
+classifies the paths and lines itself and fails closed on any doubt. The carried
+head becomes the reviewed head in the ledger and the head Chris's merge grant
+names. This is not a review round.
+
+## Retire reviewer checkouts
+
+A reviewer checkout holds no delivered work. Count it as having a delivered
+HEAD for [retire](../../implement-with-subagents/references/checkout-lifecycle.md#retire)
+step 2 when it has no staged or modified tracked files, is unlocked, its round
+verdict is recorded in task state and its HEAD equals that round's recorded
+reviewed SHA. This holds across `fix-first` rounds and squash merges, where the
+reviewed SHA never reaches the default branch. Retain and report a dirty or
+locked checkout, one with no recorded verdict or one whose HEAD differs from
+the reviewed SHA. Skip entries recorded as `shared`: the worker's checkout
+keeps the normal rule.
 
 ## Start through the owner
 
@@ -97,8 +151,31 @@ and the repository bot on the worker path.
    return it to the worker before starting any reviewer. Write the reviewer
    brief using [Plan step 3](#plan-the-review) and start the independent reviewer
    in another agent using the runtime binding.
-3. Relay the verified verdict and findings to the worker.
+3. Relay the verified verdict and findings to the worker using the
+   [message delivery rule](../../orchestrate/references/workflow/message-delivery.md).
    The worker owns every repair and sends a new review request for each
    repair commit. Follow the [recheck procedure](#record-the-verdict-and-recheck-repairs)
-   for each repair request. Keep the existing two-round limit, dispute
-   escalation and exact-clean-head push gate.
+   for each repair request. On the task-lead path, after a repair run only the
+   [affected checks](issue-delivery.md#hand-off-implementation), plus docs
+   checks when docs changed. Run the full required checks once as the final
+   gate on the pushed head, deferring them to PR CI only when
+   [equivalent coverage](issue-delivery.md#hand-off-implementation) is proven,
+   and [escalate review rounds](#escalate-review-rounds). On the
+   worker path, follow the
+   [worker path](../../orchestrate/references/workflow/worker-path.md).
+   Keep the exact-clean-head push gate.
+
+## Escalate review rounds
+
+On the task-lead path run up to 3 review rounds without asking Chris. Ask in
+the task-lead thread with a [`needs you`](task-contract.md) hand-back and hold
+the push:
+
+- earlier, on a dispute: the worker or lead disagrees with an unwithdrawn
+  finding;
+- earlier, on a repeated finding: the same defect returns after a repair
+  claimed to fix it;
+- after round 3 without `ship`.
+
+A failed reviewer launch is not a round. A new, distinct finding in a later
+round is not a repeat.

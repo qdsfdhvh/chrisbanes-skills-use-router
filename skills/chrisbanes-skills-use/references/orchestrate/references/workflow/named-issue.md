@@ -26,7 +26,9 @@ its merge at the host before sending the merged hand-back.
    migration claim's release with its controller before writes. Return active
    foreign claims or conflicting PRs to their owner. Reuse verified owned
    work. Keep claims for this route in the ledger.
-3. Derive the runnable frontier from verified native blockers, descendant
+3. Before recording or launching work, and on each continuation, apply
+   [admission step 1](admission.md)'s full-ledger check against the locked
+   ledger, including rows left out of Rebuild. Derive the runnable frontier from verified native blockers, descendant
    outcomes, accepted PR boundaries and the root's own acceptance. The
    tracker owns the graph. Record stable root and covered-item identities,
    blockers, accepted PR grouping, target branch and SHA, evidence pointers,
@@ -44,8 +46,9 @@ its merge at the host before sending the merged hand-back.
    baseline and acceptance checks. The brief authorizes no implementation
    worker. Preserve uncertainty about a parent whose own work remains.
 5. Admit newly runnable outcomes after a verified completion hand-back or an
-   authorized interactive continuation. Scheduled wakes only reconcile
-   already admitted rows. Confirm and record purpose and exact scope at each
+   authorized interactive continuation. A [scheduled wake](board.md#run-a-wake)
+   may start already-admitted rows that are now free. Apply the board workflow
+   for new board intake. Confirm and record purpose and exact scope at each
    launch. Never duplicate a retained or unknown launch.
 
 ## Verify closing references and merge
@@ -76,16 +79,17 @@ its merge at the host before sending the merged hand-back.
 
 ## Reconcile issue completion
 
-1. Verify task-lead outcome messages against the assigned row and runtime.
+1. Verify task-lead `retired` and `cleanup pending: closure` messages against
+   the assigned row and runtime.
    A ready PR, verified merge or an empty candidate is individually
    insufficient for issue completion. Send verified host merge evidence to
    the lead once and reconcile ambiguous deliveries by identity.
-2. Read the reported exact issue, acceptance evidence and terminal tracker
-   state afresh. Store merge, no-change evidence, closure, pending
-   operations and cleanup separately. Keep an accepted but open outcome
-   pending with its exact reason. For a required child, use its verified
-   acceptance and closure before unlocking the parent. The parent's own
-   criteria still require verification.
+2. Read the exact issue and acceptance evidence from the task state file and
+   the terminal tracker state afresh. Store merge, no-change evidence,
+   closure, pending operations and cleanup separately. Keep an accepted but
+   open outcome pending with its exact reason. For a required child, use its
+   verified acceptance and closure before unlocking the parent. The parent's
+   own criteria still require verification.
 3. Reconcile native closure against the intended set. Keep a proven
    unintended close pending authorized recovery through the tracker binding.
    If the tracker close or host merge is unknown, preserve the existing

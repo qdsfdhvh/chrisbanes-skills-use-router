@@ -1,7 +1,10 @@
 # Admit work
 
 1. **Bound the lead's reads.** Use the ledger, runtime and host for workflow and
-   status answers. Read enough to establish scope, anticipated paths, overlap,
+   status answers. Read every ledger row, including rows left out of Rebuild, for
+   duplicate checks (task ID, issue, PR, branch, launch key, claim and covered
+   issue identities) and lookup answers; do not admit a duplicate of a
+   left-out task. Read enough to establish scope, anticipated paths, overlap,
    capacity and routing. Read diffs, reviewer verdicts and host state to verify
    delivery. Leave deep code reading, diagnosis and design analysis to workers.
 2. **Investigate through a read-only worker.** Delegate requests to review,
@@ -27,10 +30,13 @@
    work only with user authorization.
 3. **Admit code work.** For a new T3 task explicitly requesting named-issue
    delivery, apply [named issue admission](named-issue.md#admit-the-scope).
+   For a board issue, use [board admission](board.md#admit-and-sync).
    For the worker path, use the issue named in the request or create one on
-   request as before. For chat work create an issue only on request. Maintain its status and link it from the PR. Without an issue, put
-   the request in the PR body. Identify a bounded outcome and checks. On the
-   worker path, use [to-plan](../../../to-plan/DOC.md) and wait for user
+   request as before. For new chat work on the task-lead path without an issue,
+   apply the [issue scope rule](board.md#track-chat-work). Maintain the issue's
+   status and link it from the PR. Without an issue, put the request in the PR
+   body. Identify a bounded outcome and checks. On the worker path, use
+   [to-plan](../../../to-plan/DOC.md) and wait for user
    approval if requirements, design or scope need a material decision. On the
    task-lead path, admit on coarse paths and have the task lead plan material
    choices, then recheck its refined paths before giving the go-ahead. Compare
@@ -53,7 +59,8 @@ fetch or verification fails.
 On the task-lead path, route the task lead with
 [delegation](../../../delegation/DOC.md). Verify and record the authority
 pointer and use the [lead-task brief](../../../lead-task/DOC.md#brief-and-hand-backs).
-Use the T3 Code Launch step to provision the task lead and start its brief.
+Use the runtime binding's Launch step, T3 Code or BB, to provision the task
+lead and start its brief.
 
 On the worker path, use the following brief.
 
