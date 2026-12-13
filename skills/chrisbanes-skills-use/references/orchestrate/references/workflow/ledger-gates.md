@@ -39,7 +39,7 @@ in the runtime.
    question message ID once available. Recover pending questions on every wake
    and check the thread for replies. Keep the question's action blocked until
    its answer is verified. For a task lead's `needs you` entry,
-   read Chris's exact answer to that question in the row's bound task-lead
+   read the user's exact answer to that question in the row's bound task-lead
    thread. On T3 Code, require an original item with `createdBy: "user"`
    and no `senderThreadId`; on BB, require the user-event fields in the
    [BB binding's](../bb.md) Message step. Apply step 3's checks for text, scope and later
@@ -80,6 +80,17 @@ in the runtime.
    read shows a left-out row's exact recorded identity (dispatch, thread,
    worktree, branch, watch or PR) as live or unretired, that is conflicting
    evidence. Return the row to view and reconcile it individually.
+6. **Record a route outage once.** The bot records an unavailable route
+   under lock as one repository-scope note with the route, since when and
+   evidence, and opens one `needs you` entry for it, not a repository issue.
+   The entry's question is whether to clear or keep the outage and its blocked
+   action is launches on that route. An `env` proposal that reports a route
+   outage records or updates this note and its entry; it opens no other entry.
+   The [digest](board.md#chat-output-and-needs-you-digest) shows it once from that
+   open entry. Briefs point to the recorded note instead of restating the
+   outage. Routing skips that route until the user clears it, or a launch on
+   it that the user directs or that was already in flight succeeds; then
+   record the evidence under lock, clear the note and close the entry.
 
 Proceed only after the rebuild, applicable holds and questions are cleared,
 any required authority is verified, and the action's own gates pass.

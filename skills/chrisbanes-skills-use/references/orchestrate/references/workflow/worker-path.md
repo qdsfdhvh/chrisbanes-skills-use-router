@@ -13,8 +13,12 @@ behavioral review, routing and any lead relay required by the worker runtime.
 Require a SHA-bound `ship`, `fix-first` or `rethink`.
 Only the reviewer may withdraw its finding.
 Send repairs to the original worker and follow the planned review route for
-rechecks. Escalate disputes. After two pre-push rounds without ship, stop
-and ask the user. Require ship on the exact clean head before every push.
+rechecks. Apply the
+[review-round rule](../../../lead-task/references/review.md#escalate-review-rounds)
+with the bot as owner. The bot records the tie-break decision in the task's
+ledger row. It files follow-ups from its review record per
+[follow-ups](follow-ups.md). Require ship on the exact clean head before every
+push.
 
 ## Verify delivery
 
@@ -34,4 +38,6 @@ Verify merge at the host,
 persist the outcome, settle worker and reviewer and apply
 [checkout retirement](../../../implement-with-subagents/references/checkout-lifecycle.md#retire).
 Verify disposition in the runtime inventory. Keep cleanup pending on failure.
-On abandonment settle both threads while preserving the branch and worktree.
+On abandonment keep the branch and settle both threads; settling may remove the
+worktree, so copy its work first through Retire in the runtime binding, where
+the binding copies.

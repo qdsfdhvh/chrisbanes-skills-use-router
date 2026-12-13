@@ -33,6 +33,16 @@ and the repository bot on the worker path.
    the owner's explicit grant for configured check skills to start their own
    subagents. Require those subagents to stay read-only, make no remote
    writes and start no further subagents. Forbid all other delegation.
+   For test-coverage work, state the blocking threshold in the brief from
+   round 1: only an approved acceptance criterion left unproven, or a real
+   defect in code this change ships, blocks. Record other uncaught mutants and
+   coverage gaps, including those in changed code, as follow-ups in the PR or
+   handoff record, and hand back the non-nit ones as `retired` proposals for
+   the bot to file per
+   [follow-ups](../../orchestrate/references/workflow/follow-ups.md); they do
+   not block. Route pre-existing defects in unchanged
+   code per the Defer disposition in
+   [behavioral review](behavioral-review.md#procedure) step 4.
    A fast-path or test-only diff gets one reviewer with at most two
    check skills.
 
@@ -69,6 +79,12 @@ and the repository bot on the worker path.
      check manually for worthwhile behavior-preserving simplifications.
 
    Name what you looked for and disclose any fallback you used.
+   Before giving a verdict, run every check skill the brief names, or state
+   in one line why one does not apply. Skip a skill only when the brief marks
+   it optional or its trigger clearly does not match the diff; the
+   missing-skill handling above is separate. The sizing limit in
+   [Plan step 3](#plan-the-review) caps which skills the brief names, not which
+   named skills you may skip.
 4. Check for correctness bugs yourself using
    [behavioral review](behavioral-review.md),
    regardless of the configured checks. Repeat step 1's verification after
@@ -106,11 +122,11 @@ only comments or docs. On any doubt, run a normal review round.
    Reject any add, delete, rename, copy, mode or type change, symlink or
    submodule. Run `git diff --numstat --no-textconv <ship head>..<head>` and
    reject any `-` count (binary).
-3. Reject any changed path matching `skills/**`, `.agents/**`, `AGENTS.md`,
-   `CLAUDE.md`, `docs/agents/**`, an agent definition, a plugin manifest or any
-   config.
-4. Accept as docs only `README.md`, `CHANGELOG.md`, `CONTRIBUTING.md` and
-   `docs/**/*.md` outside `docs/agents/**`. Reject every other `.md` file,
+3. Reject any changed path matching `skills/**`, `.agents/**`, `evals/**`,
+   `AGENTS.md`, `CLAUDE.md`, `docs/agents/**`, an agent definition, a plugin
+   manifest or any config.
+4. Accept as docs only repository-root `README.md`, `CHANGELOG.md` and
+   `CONTRIBUTING.md`, plus `docs/**/*.md`. Reject every other `.md` file,
    including eval prompts and fixtures and agent instruction files such as
    `.github/prompts/**`, `.cursor/rules/**` and `GEMINI.md`.
 5. In any other file, run
@@ -127,7 +143,7 @@ state. The earlier `ship` then carries to exactly that head, and the pushed
 head must equal it. Before readiness the bot reads the original `ship` for the
 earlier head in the reviewer's own thread, recomputes the diff at the host,
 classifies the paths and lines itself and fails closed on any doubt. The carried
-head becomes the reviewed head in the ledger and the head Chris's merge grant
+head becomes the reviewed head in the ledger and the head the user's merge grant
 names. This is not a review round.
 
 ## Retire reviewer checkouts
@@ -167,15 +183,86 @@ keeps the normal rule.
 
 ## Escalate review rounds
 
-On the task-lead path run up to 3 review rounds without asking Chris. Ask in
-the task-lead thread with a [`needs you`](task-contract.md) hand-back and hold
-the push:
+The owner runs up to 3 review rounds without asking the user. The owner is the
+task lead on the task-lead path and the bot on the worker path. Ask the user
+(on the task-lead path, a [`needs you`](task-contract.md) hand-back) at any
+round, and hold the push, on:
 
-- earlier, on a dispute: the worker or lead disagrees with an unwithdrawn
-  finding;
-- earlier, on a repeated finding: the same defect returns after a repair
-  claimed to fix it;
-- after round 3 without `ship`.
+- a dispute: the worker or lead disagrees with an unwithdrawn finding;
+- a repeated finding: the same defect returns after a repair claimed to fix it.
 
-A failed reviewer launch is not a round. A new, distinct finding in a later
-round is not a repeat.
+A failed reviewer launch is not a round. A reviewer that could not read the
+checkout or run the checks its brief names gives no verdict, whatever it
+returned: treat it as a failed launch and relaunch. When its route caused the
+failure, relaunch on another route and report the outage as an `env` proposal
+in your `retired` hand-back; the bot records it under
+[ledger-gates step 6](../../orchestrate/references/workflow/ledger-gates.md). A
+new, distinct finding in a later round is not a repeat.
+
+Count rounds toward the cap from the task's start, or from its tie-break
+decision (see below), not from the last `ship`: a round started after a `ship`
+(PR or bot feedback, a rebase onto a moved base) counts too. A
+[carried `ship`](#carry-ship) is not a round; neither is the convergence audit.
+
+When a round finds a substantive defect inside code an earlier repair
+introduced on the same seam, and neither a dispute nor a repeated finding is
+open, it is a patch-on-patch defect under
+[behavioral review](behavioral-review.md#procedure) step 5, where each review
+round counts as a completed round. Hold the repair of that round's findings and
+run the step 6 audit first. After the third counted round, give the audit's
+verdict and findings to the tie-break, or to the user when the tie-break is
+spent; after A's final round, to A's follow-up. Do so before any repair.
+After any other round:
+
+- `fix-first`: send one consolidated batch of the audit's and the round's
+  findings to the worker, and review the repair in the next counted round.
+- `ship`: send the round's findings to the worker as usual, and review the
+  repair in the next counted round.
+- `rethink`, or the audit finds the rule the repairs keep changing is
+  unsettled: run the tie-break now instead of another round (this replaces
+  behavioral review step 7 here). If the task's tie-break is spent, hold the
+  push and ask the user.
+
+Once 3 counted rounds have run and the current head lacks `ship` (the third
+round ended without it, or later commits such as PR-feedback repairs need review
+and cannot carry `ship`), and neither a dispute nor a repeated finding is open,
+do not ask the user and do not run a fourth round. Run one tie-break per task,
+after the audit only when the third round found a patch-on-patch defect:
+
+1. Launch a fresh, read-only, independent tie-break agent through the runtime
+   binding. It is neither the worker nor an earlier reviewer. Select its model
+   and effort from the [delegation](../../delegation/DOC.md) row for
+   conflicting evidence in the selected provider's file. Give it the original
+   request and acceptance criteria, the base and current head, every reviewer
+   thread and verdict, and the round history.
+2. It returns one decision with reasons:
+   - **A:** one final round scoped to named findings. If it is still not
+     `ship`, follow B, or C when B is unavailable.
+   - **B:** release the push hold for the best reviewed head that has `ship`,
+     with the worker resetting the branch to it if later commits exist, and
+     continue through delivery and readiness as usual. Defer the remaining
+     findings under [behavioral review](behavioral-review.md#procedure) step 4.
+     B is unavailable when no reviewed head has `ship`, or when a remaining
+     finding fails the Defer conditions there. Hand the deferred findings back
+     as `retired` proposals for the bot to file per
+     [follow-ups](../../orchestrate/references/workflow/follow-ups.md).
+   - **C:** rethink the approach and plan again.
+3. Check that B is available before following it, and take C when it is not.
+   Record the decision in task state, with the SHAs of any commits B drops, and
+   follow it without asking the user, except where the
+   [decision rule](decisions.md#take-reversible-choices) says to ask.
+
+A failed tie-break launch is not a decision. Retry on another route. If none is
+reachable, hold the push and ask the user.
+
+A tie-break decision restarts the count; the next counted round is round 1:
+
+- A allows its single final round only, which is not counted.
+- After C, taken directly or after A's final round, the owner replans and runs
+  up to 3 rounds on the new plan.
+- After B, or after A's final round ends `ship`, later rounds (such as
+  PR-feedback rechecks) run up to 3.
+
+There is no second tie-break. If those 3 rounds end without `ship` on the
+current head, or the decision cannot be followed, hold the push and ask the
+user.

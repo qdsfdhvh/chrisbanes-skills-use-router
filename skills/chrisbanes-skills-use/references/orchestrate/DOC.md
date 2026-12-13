@@ -20,11 +20,9 @@ For named issues, follow the [named issue workflow](references/workflow/named-is
    Acquire a stable sibling lock, reread the ledger, and hold the lock through
    the wake’s mutations, including atomic ledger replacement. Bind the ledger
    to the canonical repository, environment and lead thread. Verify that owner
-   under lock before every mutation. On user-directed replacement, quiesce the
-   prior lead and its schedules, transfer ownership under lock and invalidate
-   prior merge grants. Update active workers with the new lead handle and
-   send task leads `<id> lead replaced: <new bot thread>`. Until transfer,
-   other threads may only inspect. A busy lock defers the wake. An uncertain
+   under lock before every mutation. On user-directed replacement (`take over from <thread id>`),
+   follow the [take-over procedure](references/workflow/takeover.md). Until
+   transfer, other threads may only inspect. A busy lock defers the wake. An uncertain
    owner, corrupt file or missing ledger with
    existing work requires reconciliation. Initialize only on verified first use.
    Record each [row's fields](references/workflow/ledger-gates.md#row-fields).
@@ -87,19 +85,21 @@ For named issues, follow the [named issue workflow](references/workflow/named-is
    or lost replies by key; hold on uncertainty. On the next distinct silent
    wake after confirmed delivery, escalate once and await the user.
    Report one line per nonempty group. Use **closed** for verified merges,
-   **started** for verified starts,
+   **started** for verified starts, **filed** for follow-ups,
    **nudged** for task leads or worker-path workers, **needs you** for each escalated
    task and its decision. A quiet wake posts one line.
 9. **Finish against the effective done rule.** Verify the merge at the host
    and persist the outcome. [Sync board Status and claim](references/workflow/board.md#admit-and-sync)
    when applicable. Send the task lead `<id> merged at <SHA>`. On
    verified `retired`, record its outcome, settle its thread and retire its planning worktree
-   through the binding, verify disposition and complete the row. Record
+   through the binding, verify disposition and complete the row, filing
+   follow-ups from `proposals` per
+   [follow-ups](references/workflow/follow-ups.md). Record
    pending cleanup on failure or `cleanup pending`. On abandonment, send
    `<id> stop` to stop writers and preserve the branch, PR and worktrees.
-   On verified `<id> cleanup pending: stopped`, settle the task lead, keep its
-   planning worktree, record retained handles and release the slot for a
-   resumable row. Follow the [board stop procedure](references/workflow/board.md#stop-and-resume)
+   On verified `<id> cleanup pending: stopped`, settle the task lead through
+   Retire (its planning worktree may not remain), record retained handles and
+   release the slot for a resumable row. Follow the [board stop procedure](references/workflow/board.md#stop-and-resume)
    for a removed label. Use
    [worker-path retirement](references/workflow/worker-path.md#finish-code-work-against-the-effective-done-rule)
    for worker rows. After any slot release, run the

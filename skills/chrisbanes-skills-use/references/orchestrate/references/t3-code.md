@@ -30,7 +30,8 @@ worker path and for investigations.
    `delegate_task` and including a replacement task lead, in the bot thread's
    runtime mode, because T3 blocks `t3_thread_send` from a child in another
    mode to the bot thread. Carry that mode in the task-lead brief. A
-   replacement bot thread keeps the prior mode or re-verifies each child's.
+   replacement bot thread must match each unfinished child's mode, or stop at the
+   [take-over preflight](workflow/takeover.md).
    For the task lead, use a read-only planning worktree at the verified
    default branch. For a named issue, provision it and its worker at the
    separately verified delivery target from the brief, verifying the exact
@@ -69,11 +70,10 @@ worker path and for investigations.
    named in the pointer. Match the recorded `messageId` to an original local
    item from that thread with `createdBy: "user"` and no `senderThreadId`.
    Read the full item if truncated. Check text, scope and later revocation.
-   For every send in this binding, apply
-   [message delivery](workflow/message-delivery.md) with `t3_thread_send` and
-   explicit `mode: "queue"`, `"steer"` or `"restart"` for an interrupt,
-   excluding `"auto"`.
-   Use `t3_thread_send` for the task-lead brief, nudges and continuations.
+   For every send in this binding, including the task-lead brief, nudges and
+   continuations, apply [message delivery](workflow/message-delivery.md) with
+   `t3_thread_send` and explicit `mode`: `"restart"` for a stop or safety
+   hold, `"steer"` for a steer, otherwise `"queue"`, never `"auto"`.
    Give the worker the owner handle. Send local and PR handbacks to that owner
    via `t3_thread_send` with task ID. Verify each against
    the worker thread and checkout or PR. A lost or duplicated notification
@@ -100,7 +100,7 @@ worker path and for investigations.
 5. **Watch.** The worker follows [Shepherd’s native PR watch procedure](../../shepherd/references/provider-commands.md#other-hosts-with-native-pr-watches)
    for CI and feedback. When a PR opens, its owner attaches
    `watch_pull_request` with `until: merged` and ends the turn, and the bot
-   never asks Chris to ping it. If watching is unavailable for active
+   never asks the user to ping it. If watching is unavailable for active
    work, the next owner wake reads the PR and routes feedback to the existing
    worker. Before parking, the task lead uses `unwatch_pull_request` for each
    exact task-owned thread and PR that could restart a writer. Verify
@@ -125,8 +125,8 @@ worker path and for investigations.
    worker-path worker. Read that recipient's thread for the key before
    advancing the counter. If the occurrence or delivery cannot
    be identified, defer the nudge and escalation. If scheduling or timezone verification is unavailable, report the
-   gap and use manual reconciliation. Pause the two schedules on lead
-   replacement before binding replacements. If exclusive access cannot be guaranteed,
+   gap and use manual reconciliation. On lead replacement, follow the
+   [take-over procedure](workflow/takeover.md). If exclusive access cannot be guaranteed,
    disable scheduled mutation and reconcile under one confirmed lead.
    Apply [wake ordering](workflow/board.md#run-a-wake) before Launch and post
    the [scheduled wake report](../DOC.md) in the bound lead thread.
@@ -138,14 +138,28 @@ worker path and for investigations.
    Account for a shared worker checkout once. Apply the
    [reviewer-checkout rule](../../lead-task/references/review.md#retire-reviewer-checkouts).
    Settle completed threads
-   with `t3_thread_organize` and confirm readback.
+   with `t3_thread_organize` and confirm readback. Settle behaviour depends on
+   the user's T3 configuration: assume settling may remove the thread's
+   checkout and untracked files. Never change that configuration or skip
+   settling to protect a worktree. Before every settle (worker, reviewer,
+   investigator or task lead), the settling owner copies the checkout's
+   untracked or ignored plan and scratch files (planning drafts such as
+   `.scratch/to-plan/`, which Git ignores, investigation reports, prototypes) to
+   `<ledger directory>/artifacts/<task ID>/<thread ID>/`, keeping checkout-
+   relative paths inside it and outside every checkout, so copies from the
+   worker, reviewers and lead cannot overwrite each other. It also saves
+   uncommitted tracked changes there as a `git diff HEAD --binary` patch. It
+   records in the row (bot) or task state (task lead) the source thread, its
+   checkout path and HEAD SHA, the copied paths and any patch path. A checkout
+   with no untracked or ignored work and no uncommitted tracked changes needs
+   no copy.
    Release managed worktrees through their owner's supported lifecycle and
    verify the recorded path and Git worktree registration separately. The T3
    worktree list can omit detached checkouts. Record a host-cleanup handoff
    as retained pending removal while the path or registration exists.
    If settlement or retirement is unavailable, record the retained handle
-   or path and pending cleanup. On abandonment preserve the checkout and
-   branch. Avoid archiving if it would remove that checkout.
+   or path and pending cleanup. On abandonment keep the branch; settling
+   may remove the checkout, so copy its work first as above.
    For verified named-issue no-change with terminal tracker readback,
    retire only clean eligible checkouts at the accepted baseline with no
    unpublished work. Skip PR unwatch when inapplicable and preserve the
@@ -153,13 +167,19 @@ worker path and for investigations.
    After a task lead reports `retired`, the bot uses the same settlement and
    worktree readback for the task-lead thread and its planning checkout.
    After a verified `<id> cleanup pending: stopped`, the bot uses
-   `t3_thread_organize` with `action: settle` and verifies the lead is settled
-   and its planning worktree remains. If settlement would remove the worktree
-   or cannot be verified, record the retained thread and pending settlement.
+   `t3_thread_organize` with `action: settle` and verifies the lead is settled,
+   then records whether its planning worktree remains. If settlement cannot be
+   verified, record the retained thread and pending settlement.
+   Before either settle, wait for the lead's run to finish, as its hand-back
+   arrives before its turn ends: use `t3_thread_wait` or a `t3_thread_read`
+   status readback. If settlement answers "still running", retry once after the
+   run ends. Never interrupt the lead to settle it. For a lead, the order is:
+   wait for its run to end, copy, then settle.
    After a completed investigation, use the same thread settlement and readback
    for the investigator and retire only its eligible scratch checkout. Skip PR
-   unwatch and preserve any shared checkout. If settlement would remove an
-   ineligible checkout, retain the thread and record pending cleanup.
+   unwatch. Copy its reports, prototypes and uncommitted tracked changes
+   before settling, as above, then read back and record whether the checkout
+   remains.
 
 Before real tasks, run the [disposable pre-trial checks](pre-trial-checks.md)
 with these tools, and record outcomes for the installed T3 Code version.

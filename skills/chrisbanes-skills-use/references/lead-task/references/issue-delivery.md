@@ -52,11 +52,14 @@ existing task-lead push gate. Record issue completion separately from delivery.
    coverage and dispositions to the review. Return missing or stale evidence
    for the same task. Send findings to the original worker. Start a fresh
    independent reviewer on each repair round with the prior findings and
-   affected diff.
-3. Verify the reviewer's own `ship` for the clean candidate and require all
-   applicable pre-push validation before release. Preserve compatible prior
-   coverage as evidence in its own right. Renew affected validation after
-   drift and keep outstanding CI and external review distinct from readiness.
+   affected diff. A task-lead verified [carried `ship`](review.md#carry-ship)
+   is not a new round.
+3. Verify either the reviewer's own `ship` for the clean candidate or a
+   task-lead verified [carried `ship`](review.md#carry-ship), failing closed on
+   doubt, and require all applicable pre-push validation before release.
+   Preserve compatible prior coverage as evidence in its own right. Renew
+   affected validation after drift and keep outstanding CI and external review
+   distinct from readiness.
 
 ## Resolve a ticket failure
 
@@ -77,7 +80,7 @@ existing task-lead push gate. Record issue completion separately from delivery.
    [behavioral review method](behavioral-review.md)
    escalates, or the proposed fix changes the accepted contract. A verified
    alternative keeping outcome, criteria, policy and risk is eligible for a
-   contract-preserving replan. Ask Chris and require the authoritative source
+   contract-preserving replan. Ask the user and require the authoritative source
    update for changes to those terms, permissions or compatibility.
 4. For an authorized full replan with retained work, verify the effective
    predecessor plan and digest, source, base, owner, branch, exact retained PR
