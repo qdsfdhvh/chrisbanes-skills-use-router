@@ -32,8 +32,12 @@ in the runtime.
    verified, hold the action and ask the user in the lead thread. Preserve
    historical grants as evidence and ask again on lead replacement. On a
    verified user-directed replacement, under lock and before sending
-   `lead replaced`, append `{previous_lead_thread, new_lead_thread}` and the
-   replacement's verified user authority to the ledger's `lead_history`.
+   `lead replaced`, append `{previous_lead_thread, new_lead_thread,
+   authority: {thread, message}}` to the ledger's `lead_history`, where
+   `authority.thread` is the new bot thread and `authority.message` is the ID
+   of the user's verified takeover message in that thread. That
+   entry, with its authority record, is the task lead's only evidence of
+   replacement; `lead replaced` only prompts the lead to recheck the ledger.
 4. **Persist open questions.** When asking the user, record a `needs you`
    entry at task or repository scope with the question, blocked action and
    question message ID once available. Recover pending questions on every wake
@@ -46,10 +50,12 @@ in the runtime.
    revocation or limits. Verify other answers per step 3. Record the verified
    source and outcome and close the entry. Verify starting authority for a
    label-started row under the [board authority rule](board.md#verify-label-authority)
-   and for a message-started row in the current bot thread or a predecessor bot
-   thread chained through the ledger's `lead_history`, per the
-   [chat authority check](../../../lead-task/references/task-contract.md#verify-chat-authority). Merge grants and
-   release of ledger `holds` still require verification in the current bot thread.
+   and for a message-started row when its pointer is in the current bot thread
+   or in a predecessor whose `lead_history` chain runs unbroken to it, per the
+   pointer rule of the [chat authority check](../../../lead-task/references/task-contract.md#verify-chat-authority).
+   Count each hop as verified, because you verified it when you wrote it under
+   step 3. Merge grants and release of ledger `holds` still require
+   verification in the current bot thread.
 5. **Leave out finished rows on reads.** Rebuild must leave a row out of its
    view when all hold: `state` is `done`; a structured merge record (merge
    commit and reviewed head) is verified at the host with tree and content
@@ -84,7 +90,7 @@ in the runtime.
    under lock as one repository-scope note with the route, since when and
    evidence, and opens one `needs you` entry for it, not a repository issue.
    The entry's question is whether to clear or keep the outage and its blocked
-   action is launches on that route. An `env` proposal that reports a route
+   action is launches on that route. An `env` proposal or a task lead's `<id> env:` line that reports a route
    outage records or updates this note and its entry; it opens no other entry.
    The [digest](board.md#chat-output-and-needs-you-digest) shows it once from that
    open entry. Briefs point to the recorded note instead of restating the
@@ -101,4 +107,5 @@ Record task ID, original request, source and tracker or none, expected
 files/interfaces, path, authority pointer, stable launch key, verbatim task
 lead, worker and reviewer handles, branch, base, reviewed head and verdict,
 PR, state, merge grant, last activity, last processed wake, stall count,
-next action and task-lead cleanup.
+next action, task-lead cleanup, and the source thread, checkout path, HEAD
+SHA, copied artifact paths and any patch path that Retire records.

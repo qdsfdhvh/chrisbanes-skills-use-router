@@ -45,47 +45,73 @@ the new provider and model by reading the thread again and report any mismatch.
      recorded in the ledger, whether running or idle: T3 blocks
      `t3_thread_send` between threads in different modes, so any mismatch,
      broader or narrower, fails.
-   - The old bot's scheduled wakes (`list_scheduled_tasks`), if any: record
-     that set for step 4. Fail only if this thread is narrower, because T3
-     refuses that thread's deletion of a wider schedule. Do not attempt the
-     refused deletion.
+   - The old bot's wakes: the old bot's authorized set is the newest statement
+     of it in this thread for this old bot, plus any schedules it still lists
+     (`list_scheduled_tasks`). A statement is a step 2 stop that states the set
+     (a list, or "empty") or the user's reply giving the wake times and
+     timezone, or "none"; a stop that says "unknown" is not one. Read back with
+     `t3_thread_read` to the newest statement or the thread's start. With no
+     statement and nothing listed, the set is empty. If the history cannot be
+     read, or the newest statement lacks a schedule's times or timezone, the
+     set is unknown and the preflight fails. Record the set, with each
+     schedule's ID where there is one, weekday times and timezone, for step 4.
+     Fail on mode only for schedules the old bot still lists, and only if this
+     thread is narrower, because T3 refuses that thread's deletion of a wider
+     schedule. Do not attempt the refused deletion.
 
    The fixes: if the unfinished task leads or workers differ in mode from this
-   thread, the user switches this thread's mode to theirs. If the old wakes
-   would still be wider than this thread's mode after that, or there are no
-   unfinished task leads or workers and the old wakes are wider, the user
-   deletes the named schedules, and the message says the takeover will recreate
-   them in this thread's mode. Never change this thread's mode yourself.
+   thread, the user switches this thread's mode to theirs. If the old wakes it
+   still lists would still be wider than this thread's mode after that, or
+   there are no unfinished task leads or workers and they are wider, the user
+   deletes those schedules. If the set is unknown, the user states the old
+   bot's wake times and timezone, or "none". Every stop message names the old
+   bot, restates the set as recorded (the list, "empty" or "unknown"), marks
+   the schedules the user must delete, and, if the set is non-empty, says the
+   takeover will recreate it in this thread's mode. Never change this thread's
+   mode yourself.
 3. **Transfer the ledger.** Take the ledger lock, reread the ledger and read
    the old bot again, because its wakes are still live. If it is running,
-   release the lock and stop. Otherwise transfer ownership to this thread,
-   append `lead_history` with step 1's verified authority and invalidate prior
-   merge grants per [ledger-gates step 3](ledger-gates.md). Release the lock
+   release the lock and stop. Otherwise, if `lead_history` is non-empty and
+   its last `new_lead_thread` is not the outgoing `lead_thread`, an earlier
+   replacement was never recorded: record that gap, naming both threads, as a
+   ledger `notes` entry and a repository-scope `needs you` entry
+   ([ledger-gates step 4](ledger-gates.md)). Never backfill it. Then transfer
+   ownership to this thread, append `lead_history` with step 1's verified
+   authority and invalidate prior merge grants per
+   [ledger-gates step 3](ledger-gates.md). Release the lock
    after that atomic write, so a stop or wait in steps 4 to 6 never defers
    other wakes. Before each later mutation, re-take the lock and verify the
    owner.
-4. **Move the wakes.** Base this on the wakes the old bot had authorized
-   (DOC.md step 8), the set recorded in step 2, not on the schedules that
-   exist now. Schedules the user deleted as the step 2 fix still count as
-   authorized. If the old bot had none, create none, stay on manual
-   reconciliation and go to step 5. Otherwise create this thread's scheduled
-   wakes in its own mode with `schedule_task`, recreating any the user
-   deleted, then delete any old ones that remain with `delete_scheduled_task`.
-   Verify with `list_scheduled_tasks` that exactly one set remains, bound to
-   this thread. On a mismatch, stop and report. Do not delete the new set.
+4. **Move the wakes.** Use the set recorded in step 2: the wakes the old bot
+   had authorized (DOC.md step 8), including any the user deleted as a step 2
+   fix, not the schedules that exist now. If that set, or any schedule's
+   weekday times or timezone, is unknown, stop and ask the user; never fall
+   back to manual reconciliation. If the set is empty, create none, stay on
+   manual reconciliation and go to step 5. Otherwise create this thread's
+   scheduled wakes in its own mode with `schedule_task`, recreating any the
+   user deleted, then delete any old ones that remain with
+   `delete_scheduled_task`.
+   Verify with `list_scheduled_tasks` that exactly one weekday wake set
+   remains, bound to this thread. On a mismatch, stop and report. Do not
+   delete the new set.
 5. **Re-ask merge grants.** Record one `needs you` entry per pending task with
    its reviewed head ([ledger-gates step 4](ledger-gates.md)), then post one
    message listing every pending task and its reviewed head. That message counts
    as the needs-you update. Grants stay invalid until verified in this thread.
-6. **Notify the leads.** Send every task lead `<id> lead replaced: <new bot
-   thread>` and read each recipient thread to confirm delivery. On the worker
+6. **Notify the leads.** Confirm step 3's `lead_history` entry is durable
+   before sending; it is the task leads' evidence, and the message only
+   prompts each lead to recheck the ledger. Send every task lead
+   `<id> lead replaced: <new bot thread>` and read each recipient thread to
+   confirm delivery. On the worker
    path, also update each active worker with the new lead handle. Resend only
    after confirming the first send was lost.
 7. **Report.** Post one line for the takeover, then a single "needs you"
    [digest](board.md#chat-output-and-needs-you-digest) of other pending items,
-   if any. Do not repeat the merge grants from step 5.
+   if any. Include any unrecorded earlier replacement from step 3, and say
+   that task leads launched before it will hold until the user decides. Do not
+   repeat the merge grants from step 5.
 
 Finish only when every applicable step is done and verified: one owner in the
-ledger, exactly one enabled wake set if wakes are authorized and none
+ledger, exactly one enabled weekday wake set if wakes are authorized and none
 otherwise, and delivery confirmed to every task lead. A step that fails names
 the next action and waits for the user.

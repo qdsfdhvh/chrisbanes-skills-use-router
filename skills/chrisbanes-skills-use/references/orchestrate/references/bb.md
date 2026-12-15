@@ -83,6 +83,8 @@ Schedule stay with the bot.
    For every send in this binding, apply
    [message delivery](workflow/message-delivery.md) with
    `bb thread tell <id> --message-file - --mode queue`.
+   Answer every `<id> paths:` hand-back the same way: `go`, a hold with its
+   reason, or a question, then `go` when a hold clears.
    The worker sends local and PR handbacks to the lead the
    same way, with the task ID. In `bb thread log <lead> --format json`, a
    handback's `client/turn/requested` event has `initiator: "agent"` and the
@@ -140,13 +142,17 @@ Schedule stay with the bot.
    `[bb automation due:<automation ID>]`. It reuses the lead's context, so the
    lead rebuilds before trusting anything it remembers. Verify `enabled`,
    `trigger.timezone` and `nextRunAt` with `bb automation show`, and record
-   both IDs. Every `bb automation` command needs `--project <id>`. Use the
+   both wake IDs. On the same authorization, create the optional
+   [heartbeat](workflow/board.md#run-a-heartbeat) the same way, matched to this
+   lead, with `--cron "0 * * * *"` and the same timezone; retain its ID. It runs hourly, ends after one line when no ledger row is active, answers unanswered hand-backs, nudges rows idle 2 hours, fills free slots, reads only rows in the ledger-gates step 5 view, and merges only under a verified standing merge grant (details in board.md).
+   Every wake and heartbeat `--prompt` is one line that invokes the skill and repeats none of its rules, so each run follows the current skill; replace a matching automation whose prompt is not in that form by recreating it with that prompt, pausing the old one and retaining the new ID (or edit its prompt in place if the CLI offers that), and leave a matching automation already in that form alone.
+   Every `bb automation` command needs `--project <id>`. Use the
    automation ID and the run's `scheduledFor` from
    `bb automation runs <id> --project <id> --json` as the occurrence key.
    Include it in a nudge, and read the worker thread for that key before
    advancing the counter. If the occurrence or delivery cannot be
    identified, defer the nudge and escalation. On lead replacement,
-   `bb automation pause` both automations before creating replacements. If
+   `bb automation pause` every automation for this lead, including the heartbeat, before creating replacements. If
    exclusive access cannot be guaranteed, pause scheduled mutation and
    reconcile under one confirmed lead. Apply
    [wake ordering](workflow/board.md#run-a-wake) before Launch and post the

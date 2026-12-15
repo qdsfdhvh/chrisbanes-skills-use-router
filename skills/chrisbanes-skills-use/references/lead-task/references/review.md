@@ -49,11 +49,14 @@ and the repository bot on the worker path.
 ## Run the review
 
 1. In the worktree identified by the brief, verify that HEAD is at the
-   reviewed SHA and the tree is clean. Verify and record the checked-out
-   branch or detached state, matching the expected branch if the brief
-   specifies one for this worktree. If the worktree is inaccessible or
-   verification fails, report the blocker and hold review. Stay read-only
-   throughout, without checkout changes or remote writes.
+   reviewed SHA and the tree is clean. A clean tree means `git status
+   --porcelain` shows no changes, so ignored or self-ignoring caches written
+   by the brief's checks keep the tree clean and are not checkout changes.
+   Verify and record the checked-out branch or detached state, matching the
+   expected branch if the brief specifies one for this worktree. If the
+   worktree is inaccessible or verification fails, report the blocker and
+   hold review. Stay read-only throughout, without checkout changes or remote
+   writes.
 2. Use the original request and acceptance criteria in the brief as the Spec
    input for `code-review`. Continue from the brief without asking the user or
    running package setup such as `/setup-matt-pocock-skills`.
@@ -194,8 +197,9 @@ round, and hold the push, on:
 A failed reviewer launch is not a round. A reviewer that could not read the
 checkout or run the checks its brief names gives no verdict, whatever it
 returned: treat it as a failed launch and relaunch. When its route caused the
-failure, relaunch on another route and report the outage as an `env` proposal
-in your `retired` hand-back; the bot records it under
+failure, relaunch on another route and send the
+[`<id> env:` line](task-contract.md) right away. When the bot owns review, it
+records the outage note directly under
 [ledger-gates step 6](../../orchestrate/references/workflow/ledger-gates.md). A
 new, distinct finding in a later round is not a repeat.
 
