@@ -122,11 +122,12 @@ state. A queued merge stays pending.
 
 The bot inspects `list_scheduled_tasks` on authorized setup, then uses `schedule_task`
 for each missing configured wake time with `bindToCurrentThread: true` and
-`freshSession: true`. Match existing schedules to this lead, verify the wake
+`freshSession: true`. Match existing schedules bound to this thread to the configured wakes by wake time and timezone, verify the wake
 set, effective timezone and next runs against the configured or user-approved
-schedule, and retain every wake ID. On the same authorization, create the optional
-[heartbeat](workflow/board.md#run-a-heartbeat) the same way, matched to this
-lead: `schedule: {type: "interval", everyMs: 3600000}`,
+schedule, and retain every wake ID. On the same authorization, delete each wake bound to this thread whose time or timezone falls outside the configured set with
+`delete_scheduled_task`, leaving the heartbeat and webhook schedules alone,
+then verify with `list_scheduled_tasks` that, besides the heartbeat and webhook schedules, exactly the configured wake set remains enabled; on a mismatch, stop and report. On the same authorization, create the optional
+[heartbeat](workflow/board.md#run-a-heartbeat) the same way, bound to this lead: `schedule: {type: "interval", everyMs: 3600000}`,
 `bindToCurrentThread: true`, `freshSession: true`; retain its ID. Pause the
 retained heartbeat with `schedule_task` `{scheduledTaskId, enabled: false}`
 and resume it with `enabled: true`, per the
@@ -190,22 +191,24 @@ a round whose thread shares another live thread's checkout (recorded
 `shared`, or its worktree path is that checkout) settles at retire instead.
 The settled thread stays readable, so the merge gate still reads `ship`
 there. At retire, settle any round still open, then verify all are settled.
-Settle completed threads
-with `t3_thread_organize` and confirm readback. Settle behaviour depends on
-the user's T3 configuration: assume settling may remove the thread's
-checkout and untracked files. Never change that configuration or skip
-settling to protect a worktree. Before every settle (worker, reviewer,
-investigator or task lead), the settling owner copies the checkout's
-untracked or ignored plan and scratch files (planning drafts such as
-`.scratch/to-plan/`, which Git ignores, investigation reports, prototypes) to
-`<ledger directory>/artifacts/<task ID>/<thread ID>/`, keeping checkout-
-relative paths inside it and outside every checkout, so copies from the
-worker, reviewers and lead cannot overwrite each other. It also saves
-uncommitted tracked changes there as a `git diff HEAD --binary` patch. It
-records in the row (bot) or task state (task lead) the source thread, its
-checkout path and HEAD SHA, the copied paths and any patch path. A checkout
-with no untracked or ignored work and no uncommitted tracked changes needs
-no copy.
+Settle completed threads with `t3_thread_organize` and confirm readback.
+Settle behaviour depends on the user's T3 configuration: assume settling may
+remove the thread's checkout and untracked files. Never change that
+configuration or skip settling to protect a worktree. Before every settle
+(worker, reviewer, investigator, task lead or orchestrator lead), the settling
+owner copies the checkout's untracked or ignored plan and scratch files
+(planning drafts such as `.scratch/to-plan/`, which Git ignores, investigation
+reports, prototypes) to `<ledger directory>/artifacts/<task ID>/<thread ID>/`
+(`<ledger directory>/artifacts/<thread ID>/` for an orchestrator lead, which
+has no task ID), keeping checkout-relative paths inside it and outside every
+checkout, so copies from the worker, reviewers and lead cannot overwrite each
+other. It also saves uncommitted tracked changes there as a `git diff HEAD
+--binary` patch and the index as a `git diff --cached --binary` patch,
+skipping an empty patch. It records in the row (bot), the restart's
+`lead_history` entry (bot, settling an old orchestrator lead) or task state
+(task lead) the source thread, its checkout path and HEAD SHA, the copied
+paths and any patch paths. A checkout with no untracked or ignored work and
+no uncommitted tracked changes needs no copy.
 Release managed worktrees through their owner's supported lifecycle and
 verify the recorded path and Git worktree registration separately. The T3
 worktree list can omit detached checkouts. Record a host-cleanup handoff
