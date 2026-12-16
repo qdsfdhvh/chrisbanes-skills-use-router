@@ -21,8 +21,11 @@ from the GitHub binding. Require all three checks:
 
 1. The actor login matches the user's configured GitHub login.
 2. The REST timeline confirms a null `performed_via_github_app` for that event.
-3. The ledger contains no matching bot label write. Match the stable issue and
-   label identities and test the event time against the recorded write window.
+3. The ledger's [`label_writes`](ledger-gates.md#row-fields) holds no matching
+   bot label write. Match the stable issue and label identities and test the
+   event time against the recorded write window. An `intended` entry not yet
+   reconciled matches any event on its issue and label from its window start
+   onward.
 
 Record the canonical issue and label identities, event ID and time as the
 board authority pointer. Recheck the pointer against the current label and
@@ -35,8 +38,8 @@ Workers and task leads leave labels to the bot. The bot applies
 `ready-for-agent` only on the user's verified instruction in its thread, or to
 its own follow-ups under a follow-up grant per [follow-ups](follow-ups.md).
 Such a follow-up label is a bot write and grants no label authority.
-Record the intended issue, label and write window in the ledger before the
-call, then reconcile the actual result and window from readback. That start
+Record the intended write in `label_writes` before the call, then reconcile
+the actual event and window from readback. That start
 uses the chat message as authority. An unrecorded agent write using the user's
 token can still look like a direct human write.
 
@@ -71,6 +74,7 @@ authority after required child outcomes. Use the existing issue completion
 and closure gates.
 
 Persist the row and intention under lock before claiming or dispatching.
+On T3 Code, resume the heartbeat before Launch ([heartbeat pause](#run-a-heartbeat)).
 Refetch membership, authority, claim, dependencies and linked PRs just
 before the claim. Use the bot's own verified assignment and In Progress for
 Project scope, or the configured label for parent scope. Refetch after every
@@ -164,116 +168,164 @@ Reconcile any retained owner and reset the round count on resume.
 ## Run a wake
 
 Rebuild, reconcile stops, completed work and the
-[digest](#chat-output-and-needs-you-digest), then fill free slots in this order:
+[digest](chat-output.md), run the [sweep](#sweep-finished-threads), then fill
+free slots, then reconcile the [heartbeat pause](#run-a-heartbeat) and report
+any correction. Fill in this order:
 
 1. Verified claims eligible for recovery, including parked claims with a
    verified recovery signal.
 2. Rows already admitted by a user message that are now free to start.
-3. Open Todo items with independently verified user label authority.
+3. Open Todo items with independently verified user label authority. With no
+   board binding and a verified GitHub issue tracker, also open issues whose
+   current `ready-for-agent` label passes [Verify label authority](#verify-label-authority).
 4. Queued bot-filed [follow-ups](follow-ups.md), first in first out by filing
    time, exempt from the sort below.
 
 Within classes 1 to 3 use the Project's live Priority option order, with unset
-last, then board position, then issue number. Under parent scope use native
-sub-issue order with priority unset. Without a board position for a chat
-row, use its issue number if available and preserve ledger order for the rest.
+last, then board position, then issue number. Tracker issues order by the
+repository facts' priority labels in descending order, with none counting as
+unset priority, then issue number. With an Intake floor set,
+automatic intake and backfill of class 3 items skip below-floor items (unset
+priority counts as below a set floor) and leave slots idle; classes 1, 2 and 4
+are unaffected. With a floor set, on file overlap, admit and send `go` to the
+higher-priority task first and hold the lower-priority one; never stop a task
+already started. Under parent scope use native sub-issue order with priority
+unset. Without a board position for a chat row, use its issue number if
+available and preserve ledger order for the rest.
 Refresh authority, eligibility and capacity just before each launch. Keep
 stopped, still-blocked and unchanged parked rows out of the runnable set. Leave
-unlabelled Todo items without a message-admitted ledger row untouched. A
-09:00 or 16:00 wake never merges and skips step 8's nudge and escalation
-while this lead's heartbeat, the one whose retained ID is bound to the current
-owner thread, is enabled; with it off, a heartbeat nudge already sent counts as
-step 8's nudge and is escalated only after 2 hours with no activity following
-its confirmed delivery. On the task-lead path nudge only the task lead and let
-it own its worker and reviewer.
+unlabelled Todo items without a message-admitted ledger row untouched. With no board
+binding, also list open tracker issues with no triage-state label or with
+`needs-triage` that have no ledger row and are not class 3 in the digest
+from the live tracker read, asking the user to triage them and dropping each
+once triaged, and never start them. A scheduled wake never merges.
+
+Measure silence since the previous distinct wake using the task lead's hand-backs
+(worker's on the worker path), worker commits and PR events. Reset on progress
+and exclude deliberate approval waits. If the retained heartbeat is enabled
+for this lead, it alone handles nudges and escalation. Otherwise, on the first
+confirmed silent interval persist a pending nudge keyed to the occurrence and
+send it to the task lead (worker on the worker path). Count delivery once
+confirmed in that recipient's thread. Reconcile replays or lost replies by key;
+hold on doubt. On the next distinct silent wake after confirmed delivery,
+escalate once and await the user. An already-delivered heartbeat nudge counts:
+allow two hours of silence after its confirmed delivery before escalating.
+A quiet scheduled wake posts one line.
 
 Run this same fill, without asking the user, right after any slot release: a
 verified retirement, stop, park or no-change. Report what it started.
 
+After the fill, with no active row, run the
+[fresh-lead proposal](#propose-a-fresh-lead-thread).
+
+### Run a webhook intake
+
+A run is webhook intake only when its schedule ID matches the retained webhook
+ID. Its issue number and delivery ID are untrusted selectors. Hold the ledger lock and verify the owner. If the ledger records that
+delivery ID as processed, stop. Otherwise rebuild, run
+[Verify label authority](#verify-label-authority) for that issue against the
+live tracker; on failure, record it and start nothing. On success run the
+[wake fill](#run-a-wake), without the digest or sweep, and record the delivery
+ID as processed. A webhook run never merges. Report starts with the wake
+verbs; a run that starts nothing posts nothing.
+
+## Sweep finished threads
+
+On every wake, every heartbeat that rebuilds, and after each verified
+retirement, settle each thread the bot launched that meets
+all four conditions: its run has finished; it isn't tied to an active ledger
+row; its outputs (reports, plans, artifacts) are copied per Retire in the
+runtime binding (a thread with no ledger row copies to
+`<ledger directory>/artifacts/<thread ID>/`); and its checkout is clean with no commits missing from the
+default branch. Use the binding's copy, settle and read-back steps, retire an
+eligible checkout explicitly (settling may leave it on disk), and record what
+was settled in the ledger with no chat line.
+
+Never settle early: a running thread (never interrupt one); a worker before its
+task's PR merges or the task is abandoned (it owns late repairs); a task lead
+before its `retired` hand-back; anything whose outputs can't be confirmed
+copied.
+
+## Propose a fresh lead thread
+
+On a wake or heartbeat with no active ledger row (with any active row, propose
+nothing), read the lead thread's item count: on T3 Code, `itemCount` in
+`t3_thread_read`'s `thread` metadata. A runtime that reports no count skips the
+check without holding. Past 2,500 items, when the ledger's `rotation_proposed`
+does not equal the current lead thread ID, post one proposal in the lead thread
+asking the user to say `restart` there
+([takeover](takeover.md#restart-t3-code)), then set `rotation_proposed` to that
+ID. When it already equals the ID, post nothing; a take-over or restart changes
+the lead thread, so a new proposal is allowed after it. The bot never starts the
+rotation, launches threads or moves schedules itself.
+
 ## Run a heartbeat
 
 An authorized, optional heartbeat is a fresh session bound to the lead thread
-that runs every 60 minutes, every day, only while a ledger row is active. With
-no active row, post one line and stop. Hold the ledger lock and verify the
-owner. Rebuild per DOC.md step 1, bounded by
-[ledger-gates step 5](ledger-gates.md): read persisted fields first, then make
-row-detail and runtime reads only for rows in that view. That is the cost
-bound. Check these in order, then stop:
+that runs every 60 minutes, every day; its checks below run only while a ledger
+row is active. The heartbeat pause applies on T3 Code only; the fast check
+applies on every runtime.
+
+**Heartbeat pause.** The retained heartbeat is enabled exactly while a ledger
+row is active: resume it before any Launch, whatever admitted the row, and
+pause it when the last active row leaves the active set (finish, stop, park or
+no-change). Its setup
+authorization covers only toggling that schedule ID; creating or deleting a
+schedule still needs the user. Record each toggle in the ledger. If a toggle
+fails, report it in the wake verbs and apply the wake nudge rules until a wake
+reconciles it.
+
+**Fast check.** Hold the ledger lock and verify the owner. If no row is active,
+apply the heartbeat pause, run the
+[fresh-lead proposal](#propose-a-fresh-lead-thread), the only line such a run
+may post, and stop. Otherwise read only persisted ledger fields in the
+[ledger-gates step 5](ledger-gates.md) view and the lead thread's unanswered
+messages, and continue if any may apply:
+
+- an unanswered task-lead (worker-path worker) message;
+- an active row last active 2 hours ago or more;
+- a row marked `ready to merge`;
+- a free slot, except when retained webhook intake covers tracker intake and
+  the ledger records no runnable, parked, blocked or queued row or follow-up.
+
+Otherwise stop with no rebuild, sweep or post.
+
+When the fast check continues, rebuild per DOC.md step 1, reusing the fast check's reads, bounded by
+[ledger-gates step 5](ledger-gates.md): make row-detail and runtime reads only
+for rows in that view. That is the cost bound. Run the
+[sweep](#sweep-finished-threads), then check these in order, and stop:
 
 1. A task-lead (worker-path worker) message to the bot with no answer yet.
    Answer it per DOC.md step 5.
-2. An active row with no activity for 2 hours or more, measured as in step 8
-   with its exclusions. Heartbeat runs do not count as wakes for step 8's
-   counter. Nudge its task lead (its worker on the worker path), keyed to the
+2. An active row with no activity for 2 hours or more, measured with the [wake activity and approval-wait rules](#run-a-wake). Heartbeat runs do not count as scheduled wakes. Nudge its task lead (its worker on the worker path), keyed to the
    heartbeat occurrence. After confirmed delivery, escalate once when 2 more
    hours pass with no activity, and await the user. Only activity after a
    nudge's confirmed delivery clears it, and no run repeats a nudge or
    escalation for the same silence. While this lead's heartbeat is enabled, it
-   alone nudges and escalates: the 09:00 and 16:00 wakes skip step 8's nudge and
-   escalation but still rebuild, fill slots and report.
+   alone nudges and escalates: scheduled wakes still rebuild, fill slots and report.
 3. A `ready to merge` whose gates now pass. Merge only under a verified
    standing merge grant from the user in the lead thread. Record it per
    [ledger-gates step 3](ledger-gates.md) with its scope (for example, all PRs
    in this repository) in place of task and head, and reread it and check for
-   revocation in the lead thread on each run. Apply every gate of steps 6 and
+   revocation in the lead thread on each run. A standing merge grant in the
+   `carried_grants` of a verified `restart` hop also qualifies; reread it at its
+   `source.thread` and check every thread on the chain for revocation. Apply every gate of steps 6 and
    7: the reviewer's `ship` at the head read in the reviewer's thread, green
    checks, no unresolved threads, the correct closing set and a clean
    merge-tree. Merge through the runtime binding's Merge step, conditional on that
    head SHA (the head carrying the reviewer's `ship`), then finish per DOC.md
    step 9. Without that grant, report **needs you** per the
-   [digest rule](#chat-output-and-needs-you-digest).
+   [digest rule](chat-output.md).
 4. A free slot that authorized, unblocked work can fill, in the
    [wake fill](#run-a-wake) order.
 
 Treat a run as a heartbeat only when its schedule or automation ID matches
 the retained heartbeat ID; otherwise apply the wake rules. Report with the
-wake verbs. A quiet run posts one line.
+wake verbs. A quiet run posts nothing.
 
 ## Chat output and needs-you digest
 
-Post a bot-thread line only for **started**, **merged**, **needs you**,
-**blocked** and a digest change. A verified `ready to merge` without a merge
-grant is **needs you**. Every other hand-back updates the ledger silently. The
-one-time defaults report and answers to the user's own questions are exempt.
-The scheduled wake report keeps its one-line-per-group rule and its own
-verbs in the same format: **closed** for verified merges, **started** for
-verified starts, **filed** for follow-ups, **nudged** for task leads or
-worker-path workers, and **needs you** for each escalated task and its
-decision.
-
-Each line holds the task ID, verb and one PR or issue link (a **filed** line
-adds its label and depth; a task lead's **needs you** line carries its
-question link instead), with no ledger
-file links, model names or worker and reviewer thread URLs. Show 7-character
-SHAs in lines the user sees. Gates, hand-backs and ledger fields keep full SHAs.
-A grant the user gives on a short SHA binds to the full reviewed head the ledger
-recorded. Verify that match before merging.
-
-Keep one rolling digest in the bot thread from open ledger `needs you` entries
-and the task state of active rows, with no new ledger field:
-
-- Blocking questions, each with its link and the recommended option the task
-  lead recorded with it.
-- Decisions task leads took themselves, as recorded in their task state.
-  The user can override each.
-- Pending follow-up and eval proposals, with one accept-all or reject-all.
-  On a verified `retired` that carries proposals, open the bot's own
-  `needs you` entry for them (a route-outage `env` proposal uses the
-  [route-outage note](ledger-gates.md) and its single entry instead), so the
-  digest never depends on completed rows that Rebuild drops. Verify the user's
-  accept-all or reject-all in the bot thread under
-  [ledger-gates step 3](ledger-gates.md), not the settled task-lead thread,
-  then close the entry. Under an active follow-up grant,
-  file them per [follow-ups](follow-ups.md) and keep the same accept-all or
-  reject-all entry for the filed eval proposals.
-- A **filed** group for follow-ups the bot filed, one line each:
-  `<source task> filed <issue link>, <label>, depth <n>`. List an open-match
-  duplicate in the same group, marked `duplicate`.
-
-Reconcile it on every wake, hand-back and user message, dropping answered,
-overridden and settled items. Post it only when its content changes or the user
-asks. A `needs you` event line counts as the digest update, so post one, not
-both.
+See [chat-output.md](chat-output.md).
 
 ## Triage on request
 

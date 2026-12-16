@@ -4,6 +4,21 @@ Use independent behavioral review for every candidate. Configured checks add
 review lenses. The worker's owner is the task lead on the task-lead path
 and the repository bot on the worker path.
 
+## Commission candidate review
+
+For a code change, include this requirement in the planning prompt or bounded
+delivery brief. Reuse an existing compatible review task. Give the task a
+distinct ID and dependencies on the integrated change and its pre-push checks.
+Include retrievable links to the [method](behavioral-review.md), [carry rule](#carry-ship)
+and [round escalation](#escalate-review-rounds) in the plan or brief.
+
+Have the task lead commission a fresh independent read-only reviewer on a
+different model from the worker. Supply the inputs under Plan the review.
+Require coverage, findings and a SHA-bound `ship`, `fix-first` or `rethink`.
+Return repairs to their original owner. Apply the recheck and escalation rules
+below. Gate push, publication of the change and acceptance on `ship` at the
+exact final clean candidate or a verified carry.
+
 ## Plan the review
 
 1. Use [review routing](../../delegation/DOC.md) to select an
@@ -32,19 +47,29 @@ and the repository bot on the worker path.
    and a SHA-bound verdict. In the brief's Further delegation field, state
    the owner's explicit grant for configured check skills to start their own
    subagents. Require those subagents to stay read-only, make no remote
-   writes and start no further subagents. Forbid all other delegation.
+   writes and start no further subagents. Forbid all other delegation. Ask the reviewer to name any helper
+   threads `🔍 <task ID> | <check>` where its tools let it choose the
+   name.
    For test-coverage work, state the blocking threshold in the brief from
    round 1: only an approved acceptance criterion left unproven, or a real
    defect in code this change ships, blocks. Record other uncaught mutants and
    coverage gaps, including those in changed code, as follow-ups in the PR or
-   handoff record, and hand back the non-nit ones as `retired` proposals for
-   the bot to file per
+   handoff record, and hand back the non-nit ones at or above the
+   follow-up floor as `retired` proposals for the bot to file per
    [follow-ups](../../orchestrate/references/workflow/follow-ups.md); they do
    not block. Route pre-existing defects in unchanged
    code per the Defer disposition in
    [behavioral review](behavioral-review.md#procedure) step 4.
    A fast-path or test-only diff gets one reviewer with at most two
    check skills.
+
+   With `Review rigor: proportional`, reserve crash-between-any-two-writes and
+   exhaustive edge-case scrutiny for durable state transitions, external
+   effects and auth or privacy boundaries. Treat ordinary UI, layout, CLI and
+   early feature flows as ship-and-learn: block only on a defect that breaks
+   the approved acceptance criteria, or on a new crash, regression, or
+   security, privacy or data-integrity defect, and record the rest as
+   non-blocking.
 
 ## Run the review
 
@@ -70,14 +95,16 @@ and the repository bot on the worker path.
    further-delegation limits to every invocation and its subagents.
    For the defaults:
 
-   - Use the `code-review` skill from mattpocock-skills with the recorded base
-     SHA as the fixed point. The built-in `/code-review` never counts as an
-     installed match for that skill, even if listed under the same name.
+   - Use the `code-review` skill from mattpocock-skills with the brief's fixed
+     point (the recorded base SHA in the first counted round). The built-in
+     `/code-review` never counts as an installed match for that skill, even if
+     listed under the same name.
      If the skill is missing, use the built-in at effort `high`, targeting the
      supplied candidate branch by name. Hold review if that branch does not
      resolve to the reviewed SHA.
      If the built-in is also unavailable, check standards and spec manually.
-   - Use [`simplify-changes`](../../simplify-changes/DOC.md) from
+   - Only when the brief names it, use
+     [`simplify-changes`](../../simplify-changes/DOC.md) from
      chrisbanes-skills on the base..head range. If the skill is missing,
      check manually for worthwhile behavior-preserving simplifications.
 
@@ -98,7 +125,7 @@ and the repository bot on the worker path.
 ## Record the verdict and recheck repairs
 
 1. Record the reviewer's returned handles. On the task-lead path, send them
-   to the bot per the [task contract](task-contract.md). Verify the sender
+   to the bot per the [task contract](task-contract.md#send-hand-backs). Verify the sender
    and task, then read the actual verdict and findings from the reviewer's
    own record.
    A reviewer handle includes the task ID and thread ID, or the runtime's
@@ -109,9 +136,22 @@ and the repository bot on the worker path.
 2. Start a fresh independent reviewer for every recheck on either route.
    Use the runtime binding to give the reviewer read-only access at the
    repaired SHA. Brief the reviewer with the earlier findings,
-   [original inputs](#plan-the-review) and incremental diff.
+   [original inputs](#plan-the-review) and the commits since the last reviewed
+   head. With the default `Review checks`, in every later round (repair,
+   tie-break final or PR-feedback recheck) name `code-review` only, with that
+   head as its fixed point and scope the earlier findings plus those commits,
+   and never name `simplify-changes`. When the repair touches code outside the
+   earlier findings, or that head is not an ancestor of the new head, widen
+   `code-review` to base..head. Other configured checks stay as configured.
    On the task-lead path, a comment-only or doc-only repair may
    [carry `ship`](#carry-ship) instead.
+3. Once a round's verdict is recorded in task state, the owner retires that
+   round's checkout under the [reviewer-checkout rule](#retire-reviewer-checkouts)
+   (copying its outputs first) and settles its thread through Retire in the
+   runtime binding, without waiting for task retire, unless the round's thread
+   shares another live thread's checkout (recorded `shared`, or its worktree
+   path is that checkout), which settles at retire. Retire settles any round
+   still open, then verifies every round is settled.
 
 ## Carry `ship`
 
@@ -188,7 +228,7 @@ keeps the normal rule.
 
 The owner runs up to 3 review rounds without asking the user. The owner is the
 task lead on the task-lead path and the bot on the worker path. Ask the user
-(on the task-lead path, a [`needs you`](task-contract.md) hand-back) at any
+(on the task-lead path, a [`needs you`](task-contract.md#send-hand-backs) hand-back) at any
 round, and hold the push, on:
 
 - a dispute: the worker or lead disagrees with an unwithdrawn finding;
@@ -198,7 +238,7 @@ A failed reviewer launch is not a round. A reviewer that could not read the
 checkout or run the checks its brief names gives no verdict, whatever it
 returned: treat it as a failed launch and relaunch. When its route caused the
 failure, relaunch on another route and send the
-[`<id> env:` line](task-contract.md) right away. When the bot owns review, it
+[`<id> env:` line](task-contract.md#send-hand-backs) right away. When the bot owns review, it
 records the outage note directly under
 [ledger-gates step 6](../../orchestrate/references/workflow/ledger-gates.md). A
 new, distinct finding in a later round is not a repeat.
@@ -247,9 +287,9 @@ after the audit only when the third round found a patch-on-patch defect:
      continue through delivery and readiness as usual. Defer the remaining
      findings under [behavioral review](behavioral-review.md#procedure) step 4.
      B is unavailable when no reviewed head has `ship`, or when a remaining
-     finding fails the Defer conditions there. Hand the deferred findings back
-     as `retired` proposals for the bot to file per
-     [follow-ups](../../orchestrate/references/workflow/follow-ups.md).
+     finding fails the Defer conditions there. Hand the deferred findings at or
+     above the follow-up floor back as `retired` proposals for the bot to file
+     per [follow-ups](../../orchestrate/references/workflow/follow-ups.md).
    - **C:** rethink the approach and plan again.
 3. Check that B is available before following it, and take C when it is not.
    Record the decision in task state, with the SHAs of any commits B drops, and
