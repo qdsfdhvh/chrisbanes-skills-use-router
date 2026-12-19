@@ -15,10 +15,12 @@ that Gemini, Claude, and Codex models are equivalent.
      read-only or restricted roles, and `self` (or a write-enabled custom type)
      for resumable implementation and repairs.
    - **Host / ACP orchestration (e.g., `delegate_task`):** Uses the host
-     catalog's base model ID (`gemini-4-hydrogen`, `gemini-4-neon`,
+     catalog's base model ID (`gemini-helium`, `gemini-4-neon`,
      `gemini-4-carbon`) paired with its effort/thinking option (such as
      `thought_level`: `low`, `medium`, `high`, and `xhigh` where exposed;
-     `gemini-4-carbon` may cap at `high`).
+     `gemini-4-carbon` caps at `high`). In the live host catalog, Helium uses
+     the ID `gemini-helium` (not `gemini-4-helium`) alongside the legacy
+     `gemini-4-hydrogen` entry in the same tier.
    - **Antigravity CLI and `swarm` (`agy` / `swarm`):** Expose concrete Gemini
      model slugs (`agy models` or `swarm` `models`, e.g.,
      `gemini-4-neon-medium`, `gemini-4-carbon-high`) and/or `--model` with
@@ -38,7 +40,7 @@ that Gemini, Claude, and Codex models are equivalent.
    IDs) or Claude (`haiku`, `sonnet`, `opus`, `fable`, `run_in_background`)
    fields or aliases.
 3. Route by the assignment's remaining judgment, including on reassignment.
-   Hydrogen means `gemini-4-hydrogen`, Neon means `gemini-4-neon`, and Carbon
+   Helium means `gemini-helium`, Neon means `gemini-4-neon`, and Carbon
    means `gemini-4-carbon` (or their effort-suffixed slugs on `agy`/`swarm`).
    Verify model and effort availability on the active surface (`agy models`,
    `swarm` `models`, or the host capability catalog) rather than assuming
@@ -46,9 +48,9 @@ that Gemini, Claude, and Codex models are equivalent.
 
 | Assignment | Model / effort | `invoke_subagent` tier |
 |---|---|---|
-| Purely mechanical: exact checks, simple extraction, no judgment | Hydrogen / low | `flash_lite` |
-| Computer use or visual interpretation with a defined outcome: navigating screens, matching images, interpreting screenshots or drawings | Hydrogen / medium | `flash` |
-| Concise drafting or editing from supplied material, with clear audience and factual requirements | Hydrogen / medium | `flash` |
+| Purely mechanical: exact checks, simple extraction, no judgment | Helium / low | `flash_lite` |
+| Computer use or visual interpretation with a defined outcome: navigating screens, matching images, interpreting screenshots or drawings | Helium / medium | `flash` |
+| Concise drafting or editing from supplied material, with clear audience and factual requirements | Helium / medium | `flash` |
 | Ordinary bounded implementation, fixes, refactoring, and UI fixes with settled requirements and interactions (default) | Neon / medium | `flash` (or `inherit` if lead is Neon) |
 | Substantial synthesis across several sources, clear constraints | Neon / high | `pro` |
 | Complex or ambiguous: judgment across interacting components | Neon / medium | `pro` |
